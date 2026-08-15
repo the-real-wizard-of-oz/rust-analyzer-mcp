@@ -4,5 +4,5 @@ mod integration {
     mod mcp_server_test;
     mod restart;
     mod resync;
-    // mod shared_test;  // This test file doesn't exist yet
+    mod shared_test;
 }
