@@ -105,9 +105,10 @@ rust-analyzer-mcp [OPTIONS] [--] [WORKSPACE]
 `WORKSPACE` is the workspace root and defaults to the current directory. An option the server
 does not know, or a second workspace, is an error (exit status 2); nothing is taken for a path
 by accident. Write `--` before a path that starts with a dash. A value is never taken from the
-next option either: `--features --all-features` is an error, a value that starts with a dash
-has to be written as `--config=KEY=VALUE`, and an option that takes no value refuses one
-(`--all-features=false`).
+next option either: `--features --all-features` is an error. What follows an option as its
+value must not start with a dash; where it has to, write it after an `=` (`--features=-x`).
+`--config KEY=-1` needs no such care, since what follows the option there is `KEY=-1`. An
+option that takes no value refuses one (`--all-features=false`).
 
 | Option | Meaning |
 |---|---|
@@ -189,6 +190,10 @@ Both are whole seconds and capped at one week. Shutting a rust-analyzer down on
 `set_workspace` or `remove_workspace` has its own limit: it gets 5 seconds to answer before
 the process is killed.
 
+Writing to rust-analyzer falls under the request timeout as well. A message that cannot be
+written within it means rust-analyzer has stopped reading its input; the call fails saying so,
+that rust-analyzer is killed, and the next call starts a new one.
+
 ### Claude Desktop Configuration
 
 Add this to your Claude Desktop configuration (`claude_desktop_config.json`):
@@ -233,7 +238,7 @@ In a multi-workspace setup every tool accepts an optional `workspace_id` argumen
 
 Wherever a tool takes a file path it accepts a path relative to the workspace root, an absolute
 path, or a `file:` URI, which is how tool results name files. A `file:` URI that names no local
-path (one with a host part) is refused.
+path (one with a host other than `localhost`) is refused.
 
 ### Diagnostics & hover
 
@@ -345,7 +350,14 @@ worth deciding (see [Command Line and rust-analyzer Settings](#command-line-and-
   `WorkspaceEdit` (fixing up `mod`-decls and `use`-imports), the server applies it on disk and
   then physically renames the file. Both paths must lie inside the workspace once symlinks and
   `..` are resolved; a destination in a directory that does not exist yet is created there.
-  Edits whose ranges overlap are refused rather than applied.
+  A source that is a symlink is moved as the link it is; what it points to stays where it is
+  and has to lie inside the workspace too. The edits of every file are worked out before any
+  file is written: if one of them is refused (ranges that overlap, a position the file does
+  not have, a file outside the workspace), nothing is written and nothing is moved. Moves run
+  one at a time, and where both paths lie is settled again right before anything is written,
+  so that one move cannot redirect another that is waiting for rust-analyzer. That holds
+  against this server's own calls; another process rearranging the workspace during a move
+  is not guarded against.
 - **`format`** — `rustfmt` via rust-analyzer; returns text edits to apply, or `null` when
   nothing changes. Nothing is written to disk.
 

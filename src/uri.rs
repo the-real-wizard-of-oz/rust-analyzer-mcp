@@ -44,9 +44,9 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
 
 /// The path a tool call names with `arg`: `arg` itself, or the path of the `file:` URI it is.
 ///
-/// A `file:` URI that names no local path -- one with a host part, say -- is an error. Taken for
-/// a relative path instead it would name a directory called `file:` under the workspace root,
-/// which is nothing its sender can have meant.
+/// A `file:` URI that names no local path -- one with a host other than `localhost`, say -- is an
+/// error. Taken for a relative path instead it would name a directory called `file:` under the
+/// workspace root, which is nothing its sender can have meant.
 pub fn path_argument(arg: &str) -> Result<PathBuf> {
     match Url::parse(arg) {
         Ok(url) if url.scheme() == "file" => url
@@ -193,6 +193,27 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("absolute"), "{error}");
+    }
+
+    #[test]
+    fn a_path_argument_is_itself_or_the_local_path_a_file_uri_names() {
+        assert_eq!(
+            path_argument("src/lib.rs").unwrap(),
+            Path::new("src/lib.rs")
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                path_argument("file:///ws/src/lib.rs").unwrap(),
+                Path::new("/ws/src/lib.rs")
+            );
+            // `localhost` is this machine by another name.
+            assert_eq!(
+                path_argument("file://localhost/ws/src/lib.rs").unwrap(),
+                Path::new("/ws/src/lib.rs")
+            );
+        }
+        assert!(path_argument("file://elsewhere/ws/src/lib.rs").is_err());
     }
 
     #[test]
