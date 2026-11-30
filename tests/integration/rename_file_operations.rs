@@ -2,13 +2,15 @@
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
-use test_support::MCPTestClient;
+use test_support::{IsolatedProject, MCPTestClient};
 
 /// Renaming a module declared as `mod types;` renames `types.rs` too. rust-analyzer only works
 /// such a rename out for a client that says it understands file operations in a `WorkspaceEdit`.
 #[tokio::test]
 async fn renaming_a_module_returns_the_file_rename_with_the_text_edits() -> Result<()> {
-    let client = MCPTestClient::start_isolated().await?;
+    let project = IsolatedProject::new()?;
+    let lib_before = std::fs::read_to_string(project.file_path("src/lib.rs"))?;
+    let client = MCPTestClient::start(project.path()).await?;
     client.initialize_and_wait().await?;
 
     // `pub mod types;` is the first line of lib.rs; the name starts at column 8.
@@ -63,6 +65,14 @@ async fn renaming_a_module_returns_the_file_rename_with_the_text_edits() -> Resu
         lib_edits.iter().any(|e| e["newText"] == "kinds"),
         "{lib_edits:?}"
     );
+
+    // The edit is for the caller to apply; the tool itself changes nothing.
+    assert_eq!(
+        std::fs::read_to_string(project.file_path("src/lib.rs"))?,
+        lib_before
+    );
+    assert!(project.file_path("src/types.rs").is_file());
+    assert!(!project.file_path("src/kinds.rs").exists());
 
     Ok(())
 }

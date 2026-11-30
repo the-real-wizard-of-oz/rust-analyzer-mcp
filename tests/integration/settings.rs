@@ -152,3 +152,78 @@ fn feature_gated_crate() -> Result<tempfile::TempDir> {
 
     Ok(project)
 }
+
+/// The settings belong to the server process, not to the workspace it was started on: a
+/// workspace restored from the saved list and one the root is changed to later get their own
+/// rust-analyzer, and each has to be started with them.
+#[test]
+fn the_settings_reach_a_restored_workspace_and_one_the_root_is_changed_to() {
+    use super::direct::{scratch_crate, DirectServer};
+
+    let (started_on, _) = scratch_crate();
+    let (restored, _) = scratch_crate();
+    let (changed_to, _) = scratch_crate();
+    let state = tempfile::TempDir::new().expect("temp dir for the saved list");
+    std::fs::write(
+        state.path().join("workspaces.json"),
+        json!({ "workspaces": [restored.path()] }).to_string(),
+    )
+    .expect("the saved list is writable");
+    let state_dir = state.path().display().to_string();
+
+    let mut server = DirectServer::spawn_scripted_with_options(
+        started_on.path(),
+        json!({ "quiescent_after_ms": 0 }),
+        &["--config", "check.command=clippy", "--features", "extra"],
+        &[("RUST_ANALYZER_MCP_STATE_DIR", &state_dir)],
+    );
+
+    let listed = server.tool_payload("rust_analyzer_list_workspaces", json!({}));
+    let restored_id = listed["workspaces"]
+        .as_array()
+        .and_then(|all| all.iter().find(|ws| ws["default"] == false))
+        .and_then(|ws| ws["workspace_id"].as_str())
+        .unwrap_or_else(|| panic!("the saved workspace was not restored: {listed}"))
+        .to_string();
+    server.tool_payload(
+        "rust_analyzer_symbols",
+        json!({ "file_path": "src/lib.rs", "workspace_id": restored_id }),
+    );
+    let response = server.call_tool(
+        "rust_analyzer_set_workspace",
+        json!({ "workspace_path": changed_to.path().display().to_string() }),
+    );
+    assert!(
+        response.get("error").is_none(),
+        "set_workspace failed: {response}"
+    );
+
+    // One rust-analyzer per workspace that was used; the one the server was started on never was.
+    let started: Vec<Value> = server
+        .scripted_log()
+        .into_iter()
+        .filter(|entry| entry["received"] == "initialize")
+        .collect();
+    let roots: Vec<&str> = started
+        .iter()
+        .filter_map(|entry| entry["params"]["rootUri"].as_str())
+        .collect();
+    let named = |dir: &tempfile::TempDir| {
+        let name = dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        roots.iter().any(|root| root.ends_with(&name))
+    };
+    assert!(
+        named(&restored) && named(&changed_to),
+        "started on: {roots:?}"
+    );
+    for entry in &started {
+        let options = &entry["params"]["initializationOptions"];
+        assert_eq!(options["check"]["command"], "clippy", "{entry}");
+        assert_eq!(options["cargo"]["features"], json!(["extra"]), "{entry}");
+    }
+}

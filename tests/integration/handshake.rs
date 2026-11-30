@@ -49,6 +49,27 @@ async fn ping_is_answered() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_notification_is_never_answered() -> Result<()> {
+    // A message without an id expects no response; one sent all the same is a line on the
+    // channel that the host has to match to a request it never made.
+    let responses = talk_to_server(
+        &[
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","method":"no/such/notification","params":{}}"#,
+            r#"{"jsonrpc":"2.0","method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#,
+        ],
+        1,
+    )
+    .await?;
+
+    assert_eq!(responses.len(), 1, "got: {responses:?}");
+    assert_eq!(responses[0]["id"], 5);
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn unknown_requests_still_get_an_error() -> Result<()> {
     let responses = talk_to_server(
         &[r#"{"jsonrpc":"2.0","id":7,"method":"no/such/method"}"#],
