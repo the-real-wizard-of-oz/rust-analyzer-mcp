@@ -4,7 +4,9 @@
 //! `workspace/willRenameFiles` returns. Reads each affected file and applies its
 //! `TextEdit`s from the end of the file to its start (so earlier edits stay
 //! position-stable). The files are written back only once the edits of every
-//! one of them were worked out, so a refused edit leaves all of them as they were.
+//! one of them were worked out, so a refused edit leaves all of them as they were;
+//! each is written by replacing it whole, and a write that fails puts back the
+//! ones written before it.
 //!
 //! Two safety constraints:
 //! - Every edit URI must resolve to a path inside `workspace_root` — guards against an upstream
@@ -34,27 +36,36 @@ pub(super) struct FileApplyEntry {
     pub edits_applied: usize,
 }
 
-/// Apply a `WorkspaceEdit` value (as returned by an LSP server) on disk. Edits
-/// are taken from `documentChanges` (preferred) or `changes` (fallback). Other
-/// `documentChanges` kinds (`CreateFile`/`RenameFile`/`DeleteFile`) are
-/// ignored — `move_file` does the physical rename itself.
-pub(super) fn apply_workspace_edit(edit: &Value, workspace_root: &Path) -> Result<ApplyReport> {
+/// The edits of a `WorkspaceEdit` worked out against the files as they are on
+/// disk, with nothing written yet.
+pub(super) struct PlannedEdit {
+    files: Vec<PlannedFile>,
+    pub report: ApplyReport,
+}
+
+struct PlannedFile {
+    path: std::path::PathBuf,
+    original: String,
+    updated: String,
+}
+
+/// Work out a `WorkspaceEdit` value (as returned by an LSP server) for every
+/// file it names. Edits are taken from `documentChanges` (preferred) or
+/// `changes` (fallback). Other `documentChanges` kinds
+/// (`CreateFile`/`RenameFile`/`DeleteFile`) are ignored — `move_file` does the
+/// physical rename itself.
+///
+/// Nothing is written here: an edit that is refused must not leave the files
+/// before it rewritten, half a change that fits neither the old place of the
+/// moved file nor the new one.
+pub(super) fn plan_workspace_edit(edit: &Value, workspace_root: &Path) -> Result<PlannedEdit> {
     let canonical_root = workspace_root
         .canonicalize()
         .unwrap_or_else(|_| workspace_root.to_path_buf());
 
     let ops = collect_edits(edit);
     let mut report = ApplyReport::default();
-
-    // Worked out for every file before any is written: an edit that is refused
-    // must not leave the files before it rewritten, half a change that fits
-    // neither the old place of the moved file nor the new one.
-    struct Pending {
-        path: std::path::PathBuf,
-        original: String,
-        updated: String,
-    }
-    let mut pending: Vec<Pending> = Vec::new();
+    let mut files: Vec<PlannedFile> = Vec::new();
 
     for op in ops {
         let path = crate::uri::uri_to_path(&op.uri)
@@ -68,13 +79,13 @@ pub(super) fn apply_workspace_edit(edit: &Value, workspace_root: &Path) -> Resul
         }
 
         // A file listed a second time is edited as the first entry leaves it.
-        match pending.iter_mut().find(|file| file.path == canonical_path) {
+        match files.iter_mut().find(|file| file.path == canonical_path) {
             Some(file) => file.updated = apply_workspace_edit_str(&file.updated, &op.edits)?,
             None => {
                 let original = std::fs::read_to_string(&canonical_path)
                     .map_err(|e| anyhow!("Failed to read {}: {}", canonical_path.display(), e))?;
                 let updated = apply_workspace_edit_str(&original, &op.edits)?;
-                pending.push(Pending {
+                files.push(PlannedFile {
                     path: canonical_path,
                     original,
                     updated,
@@ -88,13 +99,120 @@ pub(super) fn apply_workspace_edit(edit: &Value, workspace_root: &Path) -> Resul
         });
     }
 
-    for file in &pending {
-        if file.updated != file.original {
-            std::fs::write(&file.path, &file.updated)
-                .map_err(|e| anyhow!("Failed to write {}: {}", file.path.display(), e))?;
+    Ok(PlannedEdit { files, report })
+}
+
+impl PlannedEdit {
+    /// Write every file the edits change. When one of them cannot be written,
+    /// the ones written before it are put back, so that either all of them hold
+    /// the edited text afterwards or none does.
+    pub(super) fn write(&self) -> std::result::Result<(), Undone> {
+        for (written, file) in self.files.iter().enumerate() {
+            if file.updated == file.original {
+                continue;
+            }
+            if let Err(e) = replace_file(&file.path, &file.updated) {
+                return Err(Undone {
+                    failure: anyhow!("Failed to write {}: {}", file.path.display(), e),
+                    left: self.put_back(&self.files[..written]),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Put every file back as it was before [`Self::write`]. Returns what could
+    /// not be put back, one sentence per file.
+    pub(super) fn undo(&self) -> Vec<String> {
+        self.put_back(&self.files)
+    }
+
+    fn put_back(&self, files: &[PlannedFile]) -> Vec<String> {
+        files
+            .iter()
+            .filter(|file| file.updated != file.original)
+            .filter_map(|file| {
+                replace_file(&file.path, &file.original).err().map(|e| {
+                    format!(
+                        "{} still holds the edited text ({})",
+                        file.path.display(),
+                        e
+                    )
+                })
+            })
+            .collect()
+    }
+}
+
+/// A step of a change to the workspace that failed, after which the steps
+/// before it were undone.
+#[derive(Debug)]
+pub(super) struct Undone {
+    pub failure: anyhow::Error,
+    /// What could not be put back, one sentence each; empty when the
+    /// workspace is as it was.
+    pub left: Vec<String>,
+}
+
+impl Undone {
+    /// The failure, saying on top whether the workspace is as it was before,
+    /// and if not, what was left in which state.
+    pub(super) fn into_error(self) -> anyhow::Error {
+        let Undone { failure, left } = self;
+        if left.is_empty() {
+            anyhow!("{failure}. Nothing was changed.")
+        } else {
+            anyhow!(
+                "{failure}. Not everything could be put back: {}.",
+                left.join("; ")
+            )
         }
     }
-    Ok(report)
+}
+
+/// Give `path` new content by writing a file beside it and renaming that into
+/// its place.
+///
+/// Writing into the file itself empties it first, so a write that fails
+/// halfway (a full disk) loses what was there; and it writes through a hard
+/// link to whatever else shares the file, which may lie outside the workspace.
+/// A rename swaps the whole content at once and leaves other links alone.
+fn replace_file(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::other("not a file in a directory"));
+    };
+    let beside = dir.join(format!(
+        ".{}.{}-{}.tmp",
+        name.to_string_lossy(),
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let replaced = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&beside)?;
+        file.write_all(content.as_bytes())?;
+        // The file takes the place of one that had a mode of its own.
+        file.set_permissions(std::fs::metadata(path)?.permissions())?;
+        drop(file);
+        std::fs::rename(&beside, path)
+    })();
+    if replaced.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    replaced
+}
+
+/// Work out a `WorkspaceEdit` and write it, as `move_file` does in two steps.
+#[cfg(test)]
+pub(super) fn apply_workspace_edit(edit: &Value, workspace_root: &Path) -> Result<ApplyReport> {
+    let planned = plan_workspace_edit(edit, workspace_root)?;
+    planned.write().map_err(Undone::into_error)?;
+    Ok(planned.report)
 }
 
 /// Apply a list of TextEdit JSON values to the given source string.
@@ -711,6 +829,133 @@ mod tests {
         assert!(err.to_string().contains("out of range"), "{err}");
         assert_eq!(fs::read_to_string(&first).unwrap(), "mod foo;\n");
         assert_eq!(fs::read_to_string(&second).unwrap(), "use foo;\n");
+    }
+
+    /// Nothing can be created in, removed from or renamed within `dir`; opened
+    /// again when the test is over, so the temp directory can be removed.
+    struct ReadOnly(std::path::PathBuf);
+
+    impl ReadOnly {
+        fn new(dir: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+            Self(dir.to_path_buf())
+        }
+    }
+
+    impl Drop for ReadOnly {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_has_the_ones_before_it_put_back() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir(dir.path().join("locked")).unwrap();
+        let (first, second) = (
+            dir.path().join("first.rs"),
+            dir.path().join("locked/second.rs"),
+        );
+        fs::write(&first, "mod foo;\n").unwrap();
+        fs::write(&second, "use foo;\n").unwrap();
+        let _locked = ReadOnly::new(&dir.path().join("locked"));
+
+        let edit = json!({
+            "documentChanges": [
+                replace_first_three(&first, 0..1, "pub"),
+                replace_first_three(&second, 0..1, "pub"),
+            ]
+        });
+        let err = apply_workspace_edit(&edit, dir.path()).unwrap_err();
+
+        assert!(err.to_string().contains("Nothing was changed"), "{err}");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "mod foo;\n");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "use foo;\n");
+        assert_eq!(names_in(dir.path()), ["first.rs", "locked"]);
+    }
+
+    #[test]
+    fn written_edits_can_be_taken_back() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("first.rs");
+        fs::write(&file, "mod foo;\n").unwrap();
+        let edit = json!({ "documentChanges": [replace_first_three(&file, 0..1, "pub")] });
+
+        let planned = plan_workspace_edit(&edit, dir.path()).unwrap();
+        planned.write().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "pub foo;\n");
+
+        assert_eq!(planned.undo(), Vec::<String>::new());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "mod foo;\n");
+        assert_eq!(names_in(dir.path()), ["first.rs"]);
+    }
+
+    #[test]
+    fn what_could_not_be_put_back_is_named() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir(dir.path().join("src")).unwrap();
+        let file = dir.path().join("src/first.rs");
+        fs::write(&file, "mod foo;\n").unwrap();
+        let edit = json!({ "documentChanges": [replace_first_three(&file, 0..1, "pub")] });
+        let planned = plan_workspace_edit(&edit, dir.path()).unwrap();
+        planned.write().unwrap();
+        let _locked = ReadOnly::new(&dir.path().join("src"));
+
+        let left = planned.undo();
+
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(
+            left[0].contains("first.rs") && left[0].contains("still holds the edited text"),
+            "{left:?}"
+        );
+    }
+
+    /// A file inside the workspace can share its content with one outside it;
+    /// an edit of the one inside must not reach the one outside.
+    #[test]
+    fn an_edit_does_not_write_through_a_hard_link() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let (inside, linked) = (
+            dir.path().join("first.rs"),
+            outside.path().join("theirs.rs"),
+        );
+        fs::write(&linked, "mod foo;\n").unwrap();
+        fs::hard_link(&linked, &inside).unwrap();
+        let edit = json!({ "documentChanges": [replace_first_three(&inside, 0..1, "pub")] });
+
+        apply_workspace_edit(&edit, dir.path()).unwrap();
+
+        assert_eq!(fs::read_to_string(&inside).unwrap(), "pub foo;\n");
+        assert_eq!(fs::read_to_string(&linked).unwrap(), "mod foo;\n");
+    }
+
+    #[test]
+    fn an_edited_file_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("first.rs");
+        fs::write(&file, "mod foo;\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        let edit = json!({ "documentChanges": [replace_first_three(&file, 0..1, "pub")] });
+
+        apply_workspace_edit(&edit, dir.path()).unwrap();
+
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
     }
 
     #[test]

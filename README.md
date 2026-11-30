@@ -353,13 +353,21 @@ worth deciding (see [Command Line and rust-analyzer Settings](#command-line-and-
   then physically renames the file. Both paths must lie inside the workspace once symlinks and
   `..` are resolved; a destination in a directory that does not exist yet is created there.
   A source that is a symlink is moved as the link it is; what it points to stays where it is
-  and has to lie inside the workspace too. The edits of every file are worked out before any
-  file is written: if one of them is refused (ranges that overlap, a position the file does
-  not have, a file outside the workspace), nothing is written and nothing is moved. Moves run
-  one at a time, and where both paths lie is settled again right before anything is written,
-  so that one move cannot redirect another that is waiting for rust-analyzer. That holds
-  against this server's own calls; another process rearranging the workspace during a move
-  is not guarded against.
+  and has to lie inside the workspace too, and a link to a relative path is refused when the
+  move takes it to another directory, from where it would point somewhere else. The workspace
+  root cannot be moved, nor anything into itself. The edits of every file are worked out
+  before any file is written: if one of them is refused (ranges that overlap, a position the
+  file does not have, a file outside the workspace), nothing is written and nothing is moved.
+  If a later step fails (an edited file cannot be written, the rename is refused), the files
+  already written are put back and the directories created for the move are removed; the
+  error says "Nothing was changed", or names what could not be put back. An edited file is
+  replaced whole, not written into. rust-analyzer works out edits only for a rename within
+  one directory: a move into another directory is carried out without any, and the result
+  then carries a `note` saying that no reference was updated. Moves run one at a time, and
+  where both paths lie is settled again right before anything is written, so that one move
+  cannot redirect another that is waiting for rust-analyzer. That holds against this
+  server's own calls; another process rearranging the workspace during a move is not guarded
+  against.
 - **`format`** — `rustfmt` via rust-analyzer; returns text edits to apply, or `null` when
   nothing changes. Nothing is written to disk.
 

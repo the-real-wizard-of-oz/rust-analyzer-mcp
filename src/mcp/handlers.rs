@@ -27,7 +27,7 @@ use super::{
         WORKSPACE_DIAGNOSTICS_DEFAULT_LIMIT, WORKSPACE_SYMBOL_DEFAULT_LIMIT,
     },
     workspace::WorkspaceEntry,
-    workspace_edit::{apply_workspace_edit, complete_file_renames},
+    workspace_edit::{complete_file_renames, plan_workspace_edit, Undone},
 };
 
 /// Tool-argument extractors. Each one validates a single named argument and
@@ -743,10 +743,11 @@ async fn primary_detail(
 
 /// Move a file or directory inside the workspace, fixing up `mod`-decls and
 /// `use`-imports along the way. Sequence: (1) ask rust-analyzer for the
-/// `WorkspaceEdit` via `workspace/willRenameFiles`, (2) apply that edit on
-/// disk, (3) physically rename the file, (4) drop the old URI from
-/// rust-analyzer's open-doc state and any modified files so the next tool
-/// call sees fresh content.
+/// `WorkspaceEdit` via `workspace/willRenameFiles`, (2) work that edit out for
+/// every file, (3) create the destination's missing directories, write the
+/// edited files and rename, undoing what was done if a step fails, (4) drop
+/// the old URI from rust-analyzer's open-doc state and any modified files so
+/// the next tool call sees fresh content.
 async fn handle_move_file(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> Result<ToolResult> {
     let from = args["from"]
         .as_str()
@@ -789,6 +790,31 @@ async fn handle_move_file(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> R
     let from_path = settle_source(&from_given, &canonical_root, &from)?;
     let to_path = settle_destination(&to_given, &canonical_root, &to)?;
 
+    // What cannot be done right is refused here, before rust-analyzer is
+    // waited for and before anything is created.
+    if from_path == canonical_root {
+        return Err(anyhow!("The workspace root cannot be moved: {}", from));
+    }
+    if to_path.starts_with(&from_path) {
+        return Err(anyhow!(
+            "Destination must not lie inside the source: {} → {}",
+            from,
+            to
+        ));
+    }
+    // A link to a relative path means something else from another directory.
+    if let Ok(target) = std::fs::read_link(&from_path) {
+        if target.is_relative() && from_path.parent() != to_path.parent() {
+            return Err(anyhow!(
+                "Source {} is a symlink to the relative path {}, which would point somewhere \
+                 else from {}; nothing was moved",
+                from,
+                target.display(),
+                to
+            ));
+        }
+    }
+
     let from_uri = crate::uri::path_to_uri(&from_path)?;
     let to_uri = crate::uri::path_to_uri(&to_path)?;
 
@@ -810,18 +836,41 @@ async fn handle_move_file(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> R
         ));
     }
 
-    let report = if edit.is_null() {
-        super::workspace_edit::ApplyReport::default()
+    // Every file's edits are worked out before anything is written.
+    let planned = if edit.is_null() {
+        None
     } else {
-        apply_workspace_edit(&edit, &canonical_root)?
+        Some(plan_workspace_edit(&edit, &canonical_root)?)
     };
 
-    if let Some(parent) = to_path.parent() {
-        create_missing_dirs(&canonical_root, parent)
-            .map_err(|e| anyhow!("Failed to create destination dir: {}", e))?;
+    // From here on the workspace is changed, in three steps: directories,
+    // edits, the move. A step that fails undoes the ones before it, since a
+    // declaration rewritten for a file that then did not move is a crate that
+    // no longer builds.
+    let created = match to_path.parent() {
+        Some(parent) => create_missing_dirs(&canonical_root, parent).map_err(|undone| {
+            Undone {
+                failure: anyhow!("Failed to create destination dir: {}", undone.failure),
+                left: undone.left,
+            }
+            .into_error()
+        })?,
+        None => Vec::new(),
+    };
+    let moved = (|| {
+        if let Some(planned) = &planned {
+            planned.write()?;
+        }
+        std::fs::rename(&from_path, &to_path).map_err(|e| Undone {
+            failure: anyhow!("Failed to rename {} → {}: {}", from, to, e),
+            left: planned.as_ref().map(|p| p.undo()).unwrap_or_default(),
+        })
+    })();
+    if let Err(mut undone) = moved {
+        undone.left.extend(remove_created_dirs(&created));
+        return Err(undone.into_error());
     }
-    std::fs::rename(&from_path, &to_path)
-        .map_err(|e| anyhow!("Failed to rename {} → {}: {}", from, to, e))?;
+    let report = planned.map(|planned| planned.report).unwrap_or_default();
 
     // Refresh rust-analyzer's view: drop the old URI plus every modified URI
     // so the next tool call reloads fresh content from disk.
@@ -830,13 +879,41 @@ async fn handle_move_file(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> R
         let _ = client.close_document(&entry.uri).await;
     }
 
-    wrap(json!({
+    let mut result = json!({
         "moved": { "from": from, "to": to },
         "edits": {
             "files_changed": report.files,
             "total_edits": report.total_edits,
         }
-    }))
+    });
+    // A move without edits reads like one that needed none. rust-analyzer
+    // limits itself to renames within one directory and answers anything else
+    // with no edits at all.
+    if report.total_edits == 0 {
+        result["note"] = json!(if from_path.parent() != to_path.parent() {
+            "No reference to what was moved was updated: rust-analyzer works out the edits for \
+             a rename within one directory only, and this move leaves the directory. `mod` \
+             declarations and `use` paths that name the old place have to be changed by hand."
+        } else {
+            "No reference to what was moved was updated: rust-analyzer returned no edits for \
+             this move."
+        });
+    }
+    wrap(result)
+}
+
+/// Remove the directories a failed move created, the deepest first. Returns
+/// what could not be removed, one sentence per directory.
+fn remove_created_dirs(created: &[std::path::PathBuf]) -> Vec<String> {
+    created
+        .iter()
+        .rev()
+        .filter_map(|dir| {
+            std::fs::remove_dir(dir)
+                .err()
+                .map(|e| format!("the new directory {} ({})", dir.display(), e))
+        })
+        .collect()
 }
 
 /// Held by a tool for as long as it settles where to write and writes there.
@@ -911,7 +988,28 @@ fn settle_destination(
 /// where a directory was expected would have it create directories wherever
 /// the link points. Here a symlink on the way is refused, and nothing is
 /// created below it.
-fn create_missing_dirs(canonical_root: &Path, dir: &Path) -> Result<()> {
+///
+/// Returns the directories it created, the outermost first, for a move that
+/// fails later to remove again; when it fails itself it removes them itself.
+fn create_missing_dirs(
+    canonical_root: &Path,
+    dir: &Path,
+) -> std::result::Result<Vec<std::path::PathBuf>, Undone> {
+    let mut created = Vec::new();
+    match create_missing_dirs_into(canonical_root, dir, &mut created) {
+        Ok(()) => Ok(created),
+        Err(failure) => Err(Undone {
+            failure,
+            left: remove_created_dirs(&created),
+        }),
+    }
+}
+
+fn create_missing_dirs_into(
+    canonical_root: &Path,
+    dir: &Path,
+    created: &mut Vec<std::path::PathBuf>,
+) -> Result<()> {
     let below = dir
         .strip_prefix(canonical_root)
         .map_err(|_| anyhow!("{} is not inside the workspace", dir.display()))?;
@@ -932,7 +1030,10 @@ fn create_missing_dirs(canonical_root: &Path, dir: &Path) -> Result<()> {
                 Ok(_) => return Err(anyhow!("{} is not a directory", at.display())),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     match std::fs::create_dir(&at) {
-                        Ok(()) => break,
+                        Ok(()) => {
+                            created.push(at.clone());
+                            break;
+                        }
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                         Err(e) => return Err(anyhow!("{}: {}", at.display(), e)),
                     }
@@ -1756,7 +1857,9 @@ mod tests {
         // been resolved; it became one afterwards.
         std::os::unix::fs::symlink(&outside, root.join("new")).unwrap();
 
-        let refused = create_missing_dirs(&root, &root.join("new/deep/er")).unwrap_err();
+        let refused = create_missing_dirs(&root, &root.join("new/deep/er"))
+            .unwrap_err()
+            .into_error();
 
         assert!(refused.to_string().contains("is a symlink"), "{refused}");
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
@@ -1768,7 +1871,9 @@ mod tests {
         let root = root.path().canonicalize().unwrap();
         std::fs::write(root.join("taken"), "").unwrap();
 
-        let refused = create_missing_dirs(&root, &root.join("taken/below")).unwrap_err();
+        let refused = create_missing_dirs(&root, &root.join("taken/below"))
+            .unwrap_err()
+            .into_error();
 
         assert!(
             refused.to_string().contains("is not a directory"),

@@ -168,6 +168,11 @@ fn a_file_uri_that_names_no_local_path_is_refused_rather_than_taken_for_a_relati
     assert!(error.contains("file URI"), "symbols answered: {error}");
 }
 
+/// The outcome that matters, whichever guard brings it about: taking turns
+/// alone keeps the second move out until the first is done, and so does the
+/// second look at both paths alone. Each has a test of its own in
+/// `move_failures`: `a_second_move_waits_for_the_first_to_be_done` and
+/// `a_destination_taken_while_the_move_waited_is_not_written_over`.
 #[test]
 fn a_move_that_another_move_redirects_while_it_waits_stays_inside_the_workspace() {
     let nested = nested_crate();
