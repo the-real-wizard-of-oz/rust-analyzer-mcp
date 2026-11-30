@@ -44,17 +44,12 @@ fn symbols_point_at_the_name_and_keep_their_members() {
         .collect();
     assert_eq!(fields, ["name", "age"]);
 
-    // The position is usable as-is: hover there answers about `run`.
-    let hover = loop {
-        let hover = server.tool_payload(
-            "rust_analyzer_hover",
-            json!({ "file_path": "src/lib.rs", "line": 7, "character": 7 }),
-        );
-        if !hover.is_null() {
-            break hover;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(300));
-    };
+    // The position is usable as-is, and at once: the server was started
+    // cold, so this hover also has to sit out rust-analyzer's workspace load.
+    let hover = server.tool_payload(
+        "rust_analyzer_hover",
+        json!({ "file_path": "src/lib.rs", "line": 7, "character": 7 }),
+    );
     assert!(
         hover.to_string().contains("fn run"),
         "hover at the reported position must describe `run`, got {hover}"

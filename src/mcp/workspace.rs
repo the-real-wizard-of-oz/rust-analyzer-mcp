@@ -160,6 +160,7 @@ impl WorkspaceEntry {
             .and_then(|m| m.modified().ok());
 
         if client.is_open_and_fresh(&uri, mtime).await {
+            client.send_held_back_save(&uri).await?;
             return Ok(uri);
         }
 
@@ -177,6 +178,7 @@ impl WorkspaceEntry {
                 .open_document_with_mtime(&uri, &content, mtime)
                 .await?;
         }
+        client.send_held_back_save(&uri).await?;
         Ok(uri)
     }
 

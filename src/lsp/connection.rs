@@ -287,7 +287,7 @@ async fn handle_lsp_message(
 /// Record rust-analyzer's `quiescent` flag under [`QUIESCENT_TOKEN`], so a start
 /// can wait until the workspace is loaded. `send_replace` stores the value even
 /// while nobody is subscribed, which a plain `send` would not.
-fn handle_server_status(json_value: &Value, progress: &ProgressMap) {
+pub(super) fn handle_server_status(json_value: &Value, progress: &ProgressMap) {
     let Some(quiescent) = json_value
         .pointer("/params/quiescent")
         .and_then(Value::as_bool)

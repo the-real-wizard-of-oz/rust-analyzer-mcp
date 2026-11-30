@@ -150,16 +150,28 @@ environment doesn't preserve `HOME`.
 
 ### Start-up and Timeouts
 
-rust-analyzer is started on the first tool call. That call waits until rust-analyzer reports
-the workspace as loaded, because until then workspace-wide queries come back empty rather
-than failing. On a large workspace the first `workspace_symbol` (or a tool built on it) then
+rust-analyzer is started on the first tool call and then loads the workspace. While it
+loads, it answers from whatever it has: `null` for a hover, an empty list for references or
+a symbol search — the same answers it gives for code that nothing refers to. So every tool
+that needs the index waits for the load to finish, and reports
+`rust-analyzer is still loading the workspace` as an error if it does not finish in time,
+rather than passing such an answer on. The wait applies again whenever rust-analyzer goes
+back to loading, for instance after a `Cargo.toml` change.
+
+- Tools that answer from one file alone are never held up: `symbols`, `format`,
+  `syntax_tree`. They are what is left to ask while a large workspace loads.
+- `diagnostics` and `workspace_diagnostics` wait, then report what there is.
+- `rename` and `move_file` produce edits; they refuse during a load even when the wait is
+  turned off.
+
+On a large workspace the first `workspace_symbol` (or a tool built on it) after the load
 builds the symbol index, which alone can take longer than half a minute; later calls answer
 in milliseconds.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `RUST_ANALYZER_MCP_REQUEST_TIMEOUT_SECS` | `120` | Timeout of a single LSP request. |
-| `RUST_ANALYZER_MCP_WORKSPACE_LOAD_WAIT_SECS` | `180` | Longest wait for the workspace to load at start; `0` skips the wait. After it the call proceeds best-effort. |
+| `RUST_ANALYZER_MCP_WORKSPACE_LOAD_WAIT_SECS` | `120` | Longest a tool call waits for the workspace to load. `0` turns the wait off: tools answer from whatever is loaded. |
 
 ### Claude Desktop Configuration
 
@@ -512,8 +524,7 @@ returning the pre-edit answer for roughly 5 seconds. That delay is internal to r
 no protocol traffic happens during it, and the VFS is demonstrably already current, since
 `workspace_symbol` sees the change immediately. It cannot be shortened from the client side:
 sending `workspace/didChangeWatchedFiles` for the path makes no difference (measured: 5.01s
-either way), and opening the file explicitly makes it *worse* (10s), because the open path waits
-on cache priming. If you need a certain answer right after an edit, `cargo check` remains the
+either way). If you need a certain answer right after an edit, `cargo check` remains the
 ground truth.
 
 ## Contributing

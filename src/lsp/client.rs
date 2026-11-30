@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::{hash_map::DefaultHasher, HashMap},
+    collections::{hash_map::DefaultHasher, HashMap, HashSet},
     hash::{Hash, Hasher},
     path::PathBuf,
     process::Stdio,
@@ -19,7 +19,7 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    config::{request_timeout, workspace_load_wait, INDEXING_WAIT_TIMEOUT_SECS, QUIESCENT_TOKEN},
+    config::{request_timeout, QUIESCENT_TOKEN},
     lsp::{
         connection::{PendingEntry, PendingRequests, PendingTracker, ProgressMap, SharedStdin},
         error::LspError,
@@ -67,6 +67,11 @@ pub struct RustAnalyzerClient {
     /// arrives instead of busy-polling the diagnostics map.
     pub(super) diagnostics_changed: Arc<Notify>,
     pub(super) progress: ProgressMap,
+    /// Documents opened while rust-analyzer was still loading the workspace,
+    /// whose `didSave` is owed: rust-analyzer 1.97 and 1.98 exit on a save
+    /// that arrives during the load. Sent on the document's next use once the
+    /// load is over.
+    pub(super) held_back_saves: parking_lot::Mutex<HashSet<String>>,
     /// Set by the monitor task when rust-analyzer's process has exited. The MCP
     /// server polls this to decide whether to restart the client.
     pub(super) process_died: Arc<AtomicBool>,
@@ -88,6 +93,7 @@ impl RustAnalyzerClient {
             diagnostics: Arc::new(Mutex::new(HashMap::new())),
             diagnostics_changed: Arc::new(Notify::new()),
             progress: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            held_back_saves: parking_lot::Mutex::new(HashSet::new()),
             process_died: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -191,35 +197,33 @@ impl RustAnalyzerClient {
             .send_notification("workspace/didChangeConfiguration", Some(config_params))
             .await;
 
-        // Hold the first request back until the workspace is loaded: before
-        // that, rust-analyzer answers workspace-wide queries with an empty
-        // result instead of an error.
-        let wait = workspace_load_wait();
-        if !wait.is_zero() {
-            let started = std::time::Instant::now();
-            if self.wait_until_workspace_loaded(wait).await {
-                info!(
-                    "rust-analyzer loaded the workspace in {:.1}s",
-                    started.elapsed().as_secs_f32()
-                );
-            } else {
-                warn!(
-                    "rust-analyzer did not report the workspace as loaded within {}s; \
-                     continuing, early results may be incomplete",
-                    wait.as_secs()
-                );
-            }
-        }
-
         info!("rust-analyzer client started and initialized");
         Ok(())
     }
 
-    /// Wait until rust-analyzer reports `quiescent: true`, the process dies, or
-    /// `timeout` elapses. Returns `true` only in the first case.
-    async fn wait_until_workspace_loaded(&self, timeout: Duration) -> bool {
+    /// Whether rust-analyzer last reported itself quiescent, i.e. with the
+    /// workspace loaded and no load in flight. A client that has heard nothing
+    /// yet counts as loading.
+    pub fn is_loaded(&self) -> bool {
+        self.progress
+            .lock()
+            .get(QUIESCENT_TOKEN)
+            .is_some_and(|tx| *tx.borrow())
+    }
+
+    /// Wait until rust-analyzer reports the workspace as loaded, the process
+    /// dies, or `timeout` elapses. Returns `true` only in the first case.
+    ///
+    /// Per call, not per start: rust-analyzer goes back to loading whenever
+    /// the workspace changes shape (a `Cargo.toml` edit, a reload), and a
+    /// request sent then is answered from a partial index just like one sent
+    /// during the first load.
+    pub async fn wait_until_loaded(&self, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         loop {
+            if self.is_loaded() {
+                return true;
+            }
             if self.is_dead() {
                 return false;
             }
@@ -229,13 +233,7 @@ impl RustAnalyzerClient {
             }
             // Short slices, so a process that exits while loading ends the wait.
             let slice = remaining.min(Duration::from_millis(500));
-            if self
-                .wait_for_progress_end(QUIESCENT_TOKEN, slice)
-                .await
-                .is_ok()
-            {
-                return true;
-            }
+            let _ = self.wait_for_progress_end(QUIESCENT_TOKEN, slice).await;
         }
     }
 
@@ -627,28 +625,33 @@ impl RustAnalyzerClient {
         );
         drop(open_docs);
 
-        // Send didSave to trigger cargo check.
-        let save_params = json!({
-            "textDocument": {
-                "uri": uri
-            }
-        });
-        self.send_notification("textDocument/didSave", Some(save_params))
-            .await?;
-
-        // Wait until rust-analyzer has finished priming its symbol cache. This is
-        // the modern equivalent of the old "Indexing" token — once `cachePriming`
-        // ends, hover/definition/references see resolved symbols. Best-effort:
-        // on timeout we fall through, individual tool handlers already cope with
-        // null responses during indexing.
-        let _ = self
-            .wait_for_progress_end(
-                "rustAnalyzer/cachePriming",
-                Duration::from_secs(INDEXING_WAIT_TIMEOUT_SECS),
-            )
-            .await;
+        // A save makes rust-analyzer run its cargo check for the document. Not
+        // during a workspace load, though: rust-analyzer 1.97 and 1.98 exit on a
+        // save for a freshly opened document then. The save is owed instead and
+        // follows on the document's next use; the check rust-analyzer runs on
+        // its own once loaded covers the document until then.
+        if self.is_loaded() {
+            self.send_did_save(uri).await?;
+        } else {
+            self.held_back_saves.lock().insert(uri.to_string());
+        }
 
         Ok(())
+    }
+
+    async fn send_did_save(&self, uri: &str) -> Result<()> {
+        let params = json!({ "textDocument": { "uri": uri } });
+        self.send_notification("textDocument/didSave", Some(params))
+            .await
+    }
+
+    /// Send the `didSave` owed to a document that was opened during a
+    /// workspace load, if one is owed and the load is over. No-op otherwise.
+    pub async fn send_held_back_save(&self, uri: &str) -> Result<()> {
+        if !self.is_loaded() || !self.held_back_saves.lock().remove(uri) {
+            return Ok(());
+        }
+        self.send_did_save(uri).await
     }
 
     /// Re-sync every already-open document whose on-disk state moved since we
@@ -740,6 +743,7 @@ impl RustAnalyzerClient {
         if !removed {
             return Ok(());
         }
+        self.held_back_saves.lock().remove(uri);
         self.diagnostics.lock().await.remove(uri);
         let params = json!({
             "textDocument": { "uri": uri }
@@ -776,6 +780,7 @@ impl RustAnalyzerClient {
 
         // Clear open documents and diagnostics.
         self.open_documents.lock().await.clear();
+        self.held_back_saves.lock().clear();
         self.diagnostics.lock().await.clear();
         Ok(())
     }
@@ -842,4 +847,58 @@ fn find_rust_analyzer() -> Result<PathBuf> {
     Err(anyhow!(
         "Failed to find rust-analyzer in PATH or ~/.cargo/bin. Please ensure rust-analyzer is installed."
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lsp::connection::handle_server_status;
+
+    fn report_quiescent(client: &RustAnalyzerClient, quiescent: bool) {
+        handle_server_status(
+            &json!({
+                "method": "experimental/serverStatus",
+                "params": { "health": "ok", "quiescent": quiescent }
+            }),
+            &client.progress,
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_counts_as_loaded_only_while_rust_analyzer_says_so() {
+        let client = RustAnalyzerClient::new(PathBuf::from("."), Arc::new(Value::Null));
+        // A client that has heard nothing yet, as after every (re)start.
+        assert!(!client.wait_until_loaded(Duration::from_millis(20)).await);
+
+        report_quiescent(&client, true);
+        assert!(client.wait_until_loaded(Duration::ZERO).await);
+
+        // A reload makes rust-analyzer busy again, and the wait applies again.
+        report_quiescent(&client, false);
+        assert!(!client.wait_until_loaded(Duration::from_millis(20)).await);
+    }
+
+    #[tokio::test]
+    async fn the_wait_ends_as_soon_as_the_workspace_is_loaded() {
+        let client = Arc::new(RustAnalyzerClient::new(PathBuf::from("."), Arc::new(Value::Null)));
+        let reporter = Arc::clone(&client);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            report_quiescent(&reporter, true);
+        });
+
+        let started = std::time::Instant::now();
+        assert!(client.wait_until_loaded(Duration::from_secs(30)).await);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn the_wait_ends_when_rust_analyzer_exits_while_loading() {
+        let client = RustAnalyzerClient::new(PathBuf::from("."), Arc::new(Value::Null));
+        client.process_died.store(true, Ordering::Release);
+
+        let started = std::time::Instant::now();
+        assert!(!client.wait_until_loaded(Duration::from_secs(30)).await);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 }

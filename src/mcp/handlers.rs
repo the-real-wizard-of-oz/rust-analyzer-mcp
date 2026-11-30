@@ -4,8 +4,9 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use crate::{
+    config::workspace_load_wait,
     diagnostics::format_diagnostics,
-    lsp::RustAnalyzerClient,
+    lsp::{LspError, RustAnalyzerClient},
     protocol::mcp::{ContentItem, ToolResult},
 };
 
@@ -136,8 +137,81 @@ fn wrap(value: Value) -> Result<ToolResult> {
     })
 }
 
-/// Common path: resolve workspace from args, extract file_path, ensure the
-/// document is open, then run the LSP call.
+/// Refuse to answer from a partial index.
+///
+/// While rust-analyzer loads a workspace it answers what it is asked from
+/// whatever it has: `null` for a hover, `[]` for references or a symbol
+/// search. Those are also its answers for a position that is not on a symbol
+/// and for a symbol nothing refers to, and nothing in the response tells them
+/// apart, so "not loaded yet" reads as "this code is unused". Wait for the
+/// load instead, and say so when the wait runs out.
+async fn ensure_index_ready(client: &RustAnalyzerClient) -> Result<()> {
+    ensure_index_ready_within(client, workspace_load_wait()).await
+}
+
+async fn ensure_index_ready_within(
+    client: &RustAnalyzerClient,
+    limit: std::time::Duration,
+) -> Result<()> {
+    // A limit of zero turns the gate off: answer from whatever is loaded.
+    if limit.is_zero() || client.wait_until_loaded(limit).await {
+        return Ok(());
+    }
+    Err(still_loading(
+        client,
+        limit,
+        "An answer worked out now would be from a partial index, and an empty \
+         or null result would not mean that nothing is there.",
+    ))
+}
+
+/// The gate for tools whose result is applied rather than read: a rename
+/// computed from a partial index misses references, and applying it leaves
+/// the code half renamed. Turning the wait off does not open this gate; it
+/// only stops it from waiting.
+async fn ensure_index_ready_for_edit(client: &RustAnalyzerClient) -> Result<()> {
+    ensure_index_ready_for_edit_within(client, workspace_load_wait()).await
+}
+
+async fn ensure_index_ready_for_edit_within(
+    client: &RustAnalyzerClient,
+    limit: std::time::Duration,
+) -> Result<()> {
+    if client.wait_until_loaded(limit).await {
+        return Ok(());
+    }
+    Err(still_loading(
+        client,
+        limit,
+        "An edit worked out now could miss references, and applying it would \
+         leave the code half changed.",
+    ))
+}
+
+fn still_loading(
+    client: &RustAnalyzerClient,
+    limit: std::time::Duration,
+    consequence: &str,
+) -> anyhow::Error {
+    // The wait also ends when rust-analyzer exits; that is the thing to report then.
+    if client.is_dead() {
+        return anyhow::Error::new(LspError::ProcessDied);
+    }
+    let waited = if limit.is_zero() {
+        String::new()
+    } else {
+        format!(" after {}s", limit.as_secs())
+    };
+    anyhow!(
+        "rust-analyzer is still loading the workspace{waited}. {consequence} Ask \
+         again once it has settled; rust_analyzer_symbols on a single file works \
+         in the meantime."
+    )
+}
+
+/// Common path for tools that need the index: resolve workspace from args,
+/// extract file_path, ensure the document is open, wait for the workspace to
+/// be loaded, then run the LSP call.
 async fn with_doc<F, Fut>(
     server: &Arc<RustAnalyzerMCPServer>,
     args: &Value,
@@ -147,12 +221,38 @@ where
     F: FnOnce(Arc<RustAnalyzerClient>, String) -> Fut,
     Fut: std::future::Future<Output = Result<Value>>,
 {
+    let (client, uri) = open_doc(server, args).await?;
+    ensure_index_ready(&client).await?;
+    let value = f(client, uri).await?;
+    wrap(value)
+}
+
+/// Like [`with_doc`], for tools whose answer is worked out from the one file
+/// alone (its symbols, its syntax tree, its formatting). They answer correctly
+/// while the workspace is still loading, and are what is left to ask then.
+async fn with_doc_from_file_alone<F, Fut>(
+    server: &Arc<RustAnalyzerMCPServer>,
+    args: &Value,
+    f: F,
+) -> Result<ToolResult>
+where
+    F: FnOnce(Arc<RustAnalyzerClient>, String) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    let (client, uri) = open_doc(server, args).await?;
+    let value = f(client, uri).await?;
+    wrap(value)
+}
+
+async fn open_doc(
+    server: &Arc<RustAnalyzerMCPServer>,
+    args: &Value,
+) -> Result<(Arc<RustAnalyzerClient>, String)> {
     let ws = server.resolve_workspace(args).await?;
     let file_path = params::file_path(args)?;
     let uri = ws.open_document_if_needed(&file_path).await?;
     let client = ws.current_client().await?;
-    let value = f(client, uri).await?;
-    wrap(value)
+    Ok((client, uri))
 }
 
 pub async fn handle_tool_call(
@@ -179,6 +279,7 @@ pub async fn handle_tool_call(
             let ws = server.resolve_workspace(&args).await?;
             let uri = ws.open_document_if_needed(&file_path).await?;
             let client = ws.current_client().await?;
+            ensure_index_ready(&client).await?;
             let value = client.hover(&uri, line, ch).await?;
             wrap(truncate_hover(value, HOVER_MAX_BYTES, verbose))
         }
@@ -208,6 +309,7 @@ pub async fn handle_tool_call(
             let ws = server.resolve_workspace(&args).await?;
             let uri = ws.open_document_if_needed(&file_path).await?;
             let client = ws.current_client().await?;
+            ensure_index_ready(&client).await?;
             let value = client.completion(&uri, line, ch).await?;
             wrap(truncate_completion(value, limit, verbose))
         }
@@ -219,14 +321,14 @@ pub async fn handle_tool_call(
                 verbose,
                 DOCUMENT_SYMBOLS_DEFAULT_LIMIT,
             );
-            with_doc(server, &args, move |c, uri| async move {
+            with_doc_from_file_alone(server, &args, move |c, uri| async move {
                 let value = c.document_symbols(&uri).await?;
                 Ok(shape_document_symbols(value, cursor, limit, verbose))
             })
             .await
         }
         "rust_analyzer_format" => {
-            with_doc(server, &args, move |c, uri| async move {
+            with_doc_from_file_alone(server, &args, move |c, uri| async move {
                 c.formatting(&uri).await
             })
             .await
@@ -244,11 +346,10 @@ pub async fn handle_tool_call(
                 .as_str()
                 .ok_or_else(|| anyhow!("Missing new_name"))?
                 .to_string();
-            with_doc(server, &args, move |c, uri| async move {
-                let edit = c.rename(&uri, line, ch, &new_name).await?;
-                complete_file_renames(&c, edit).await
-            })
-            .await
+            let (client, uri) = open_doc(server, &args).await?;
+            ensure_index_ready_for_edit(&client).await?;
+            let edit = client.rename(&uri, line, ch, &new_name).await?;
+            wrap(complete_file_renames(&client, edit).await?)
         }
         "rust_analyzer_prepare_rename" => {
             let (line, ch) = params::position(&args)?;
@@ -339,7 +440,7 @@ pub async fn handle_tool_call(
         }
         "rust_analyzer_syntax_tree" => {
             let range = params::optional_range(&args)?;
-            with_doc(server, &args, move |c, uri| async move {
+            with_doc_from_file_alone(server, &args, move |c, uri| async move {
                 c.syntax_tree(&uri, range).await
             })
             .await
@@ -394,6 +495,10 @@ async fn handle_explore_symbol(
     let ws = server.resolve_workspace(&args).await?;
     let uri = ws.open_document_if_needed(&file_path).await?;
     let client = ws.current_client().await?;
+    // Before the buckets: during a load every one of them would come back
+    // null or run out of its two seconds, and the composite would read as
+    // "nothing known about this symbol".
+    ensure_index_ready(&client).await?;
 
     let refs_timeout = std::time::Duration::from_secs(2);
 
@@ -483,6 +588,7 @@ async fn handle_get_type_by_name(
 
     let ws = server.resolve_workspace(&args).await?;
     let client = ws.ensure_client_started().await?;
+    ensure_index_ready(&client).await?;
 
     let raw = client.workspace_symbol(last_segment).await?;
     let all_symbols: Vec<Value> = match raw {
@@ -658,6 +764,7 @@ async fn handle_move_file(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> R
     // Ensure rust-analyzer is up so it can compute the edit. We don't need to
     // didOpen the moving file — willRenameFiles is workspace-level.
     let client = ws.ensure_client_started().await?;
+    ensure_index_ready_for_edit(&client).await?;
     let edit = client.will_rename_files(&from_uri, &to_uri).await?;
 
     let report = if edit.is_null() {
@@ -823,6 +930,9 @@ async fn handle_impact(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> Resu
     let ws = server.resolve_workspace(&args).await?;
     let uri = ws.open_document_if_needed(&file_path).await?;
     let client = ws.current_client().await?;
+    // Before the buckets, for the same reason as in `handle_explore_symbol`:
+    // an impact of zero during a load would read as "safe to change".
+    ensure_index_ready(&client).await?;
 
     // Stage 1: four parallel queries — three direct lookups plus the two
     // hierarchy `prepare*` calls. The hierarchy fan-outs in stage 2 depend
@@ -978,6 +1088,7 @@ async fn handle_call_hierarchy(
     let ws = server.resolve_workspace(&args).await?;
     let uri = ws.open_document_if_needed(&file_path).await?;
     let client = ws.current_client().await?;
+    ensure_index_ready(&client).await?;
 
     let prepared = client.prepare_call_hierarchy(&uri, line, ch).await?;
     let prepared_items: Vec<Value> = match prepared {
@@ -1076,6 +1187,7 @@ async fn handle_type_hierarchy(
     let ws = server.resolve_workspace(&args).await?;
     let uri = ws.open_document_if_needed(&file_path).await?;
     let client = ws.current_client().await?;
+    ensure_index_ready(&client).await?;
 
     let prepared = client.prepare_type_hierarchy(&uri, line, ch).await?;
     let prepared_items: Vec<Value> = match prepared {
@@ -1135,6 +1247,7 @@ async fn handle_workspace_symbol(
     let snippet_opts = params::snippet_opts(&args);
     let ws = server.resolve_workspace(&args).await?;
     let client = ws.ensure_client_started().await?;
+    ensure_index_ready(&client).await?;
     let value = client.workspace_symbol(query).await?;
     let paginated = paginate_workspace_symbol(value, cursor, limit, verbose);
     wrap(maybe_enrich_locations(paginated, snippet_opts))
@@ -1174,6 +1287,9 @@ async fn handle_diagnostics(
     let ws = server.resolve_workspace(&args).await?;
     let uri = ws.open_document_if_needed(&file_path).await?;
     let client = ws.current_client().await?;
+    // Give a loading workspace its time, then report what there is: unlike a
+    // lookup, a diagnostics list is still worth having when it is incomplete.
+    client.wait_until_loaded(workspace_load_wait()).await;
 
     // Try once eagerly — diagnostics may already be cached from a prior call.
     let mut result = match client.diagnostics(&uri).await {
@@ -1225,6 +1341,7 @@ async fn handle_workspace_diagnostics(
     let snippet_opts = params::snippet_opts(&args);
     let ws = server.resolve_workspace(&args).await?;
     let client = ws.ensure_client_started().await?;
+    client.wait_until_loaded(workspace_load_wait()).await;
     let result = client.workspace_diagnostics().await?;
     let workspace_root = ws.root_clone();
     let formatted = format_workspace_diagnostics(&workspace_root, &result);
