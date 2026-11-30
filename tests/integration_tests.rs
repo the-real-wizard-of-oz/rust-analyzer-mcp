@@ -2,6 +2,7 @@ mod integration {
     mod cancellation;
     mod diagnostics;
     mod edit_positions;
+    mod handshake;
     mod ipc_retry;
     mod mcp_server_test;
     mod rename_file_operations;
