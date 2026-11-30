@@ -163,18 +163,29 @@ impl DirectServer {
     /// Call several tools at once and return their payloads in the order
     /// asked, each of which must be a success.
     pub fn tool_payloads_at_once(&mut self, calls: &[(&str, Value)]) -> Vec<Value> {
-        let mut ids = Vec::new();
-        for (name, arguments) in calls {
-            self.next_id += 1;
-            ids.push(self.next_id);
-            self.write(&json!({
-                "jsonrpc": "2.0",
-                "id": self.next_id,
-                "method": "tools/call",
-                "params": { "name": name, "arguments": arguments }
-            }));
-        }
+        let ids: Vec<u64> = calls
+            .iter()
+            .map(|(name, arguments)| self.start_tool(name, arguments.clone()))
+            .collect();
+        self.finish_tools(&ids)
+    }
 
+    /// Send a tool call without waiting for its answer; [`Self::finish_tools`]
+    /// collects it. For calls that have to overlap in a set order.
+    pub fn start_tool(&mut self, name: &str, arguments: Value) -> u64 {
+        self.next_id += 1;
+        self.write(&json!({
+            "jsonrpc": "2.0",
+            "id": self.next_id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }));
+        self.next_id
+    }
+
+    /// The payloads of the calls started under `ids`, in that order, each of
+    /// which must be a success.
+    pub fn finish_tools(&mut self, ids: &[u64]) -> Vec<Value> {
         let mut answers: Vec<Option<Value>> = vec![None; ids.len()];
         while answers.iter().any(Option::is_none) {
             let message = self
@@ -190,14 +201,16 @@ impl DirectServer {
             };
             assert!(
                 message.get("error").is_none(),
-                "{} failed: {}",
-                calls[at].0,
+                "call {} failed: {}",
+                ids[at],
                 message["error"]
             );
             let text = message["result"]["content"][0]["text"]
                 .as_str()
-                .unwrap_or_else(|| panic!("{} returned no text content: {message}", calls[at].0));
-            answers[at] = Some(serde_json::from_str(text).expect("a JSON payload"));
+                .unwrap_or_else(|| panic!("call {} returned no text content: {message}", ids[at]));
+            answers[at] = Some(
+                serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string())),
+            );
         }
         answers.into_iter().flatten().collect()
     }

@@ -79,6 +79,9 @@ pub type FlycheckProgress = Arc<watch::Sender<Flycheck>>;
 /// token per workspace it checks.
 const FLYCHECK_TOKEN: &str = "rust-analyzer/flycheck/";
 
+/// How many saves are remembered for telling whose check a check was.
+const SAVES_REMEMBERED: usize = 32;
+
 /// What rust-analyzer has reported about its cargo checks, and when it was
 /// last given a reason to start one.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -88,9 +91,19 @@ pub struct Flycheck {
     /// How many checks have begun, counted so that a check started after some
     /// point in time can be told from one that was already running.
     started: u64,
+    /// How many checks have begun under each token heard of since the
+    /// workspace was last loaded: one token per workspace rust-analyzer checks.
+    begun: HashMap<String, u64>,
     /// When rust-analyzer was last given a reason to start a check: a save or
     /// a check request of ours, or the end of a workspace load.
     last_stir: Option<Instant>,
+    /// When a check was last seen to end.
+    last_end: Option<Instant>,
+    /// The last saves sent, oldest first. A save makes rust-analyzer check the
+    /// saved document's package, in place of whatever it was checking.
+    saves: VecDeque<(Instant, String)>,
+    /// How many checks were asked for outright.
+    asks: u64,
 }
 
 impl Flycheck {
@@ -98,12 +111,14 @@ impl Flycheck {
     pub fn begin(&mut self, token: &str) {
         self.running.insert(token.to_string());
         self.started += 1;
+        *self.begun.entry(token.to_string()).or_default() += 1;
     }
 
     /// Records the check under `token` ending, whether it ran out or was
     /// cancelled to make way for another.
-    pub fn end(&mut self, token: &str) {
+    pub fn end(&mut self, token: &str, now: Instant) {
         self.running.remove(token);
+        self.last_end = Some(now);
     }
 
     /// Records that rust-analyzer was just given a reason to start a check.
@@ -111,12 +126,68 @@ impl Flycheck {
         self.last_stir = Some(now);
     }
 
+    /// Records that a workspace load just ended. rust-analyzer starts a check
+    /// of its own then, and the workspaces it checks may no longer be the ones
+    /// it checked before the load.
+    pub fn loaded(&mut self, now: Instant) {
+        self.stir(now);
+        self.begun.clear();
+    }
+
+    /// Records that a check was just asked for outright.
+    pub fn asked(&mut self, now: Instant) {
+        self.stir(now);
+        self.asks += 1;
+    }
+
+    /// How many checks were asked for outright so far.
+    #[cfg(test)]
+    pub fn asks(&self) -> u64 {
+        self.asks
+    }
+
+    /// Records that `uri` was just saved, which is a reason to start a check
+    /// and says of which package.
+    pub fn saved(&mut self, uri: &str, now: Instant) {
+        self.stir(now);
+        if self.saves.len() == SAVES_REMEMBERED {
+            self.saves.pop_front();
+        }
+        self.saves.push_back((now, uri.to_string()));
+    }
+
+    /// Whether a document other than `uri` was saved after `since`.
+    pub fn saved_another_since(&self, since: Instant, uri: &str) -> bool {
+        self.saves
+            .iter()
+            .any(|(at, saved)| *at > since && saved != uri)
+    }
+
     /// Whether a check has begun since `earlier`.
     pub fn started_since(&self, earlier: &Self) -> bool {
         self.started > earlier.started
     }
 
-    /// Whether a check begun since `earlier` has ended, with none still going.
+    /// Whether a check has begun since `earlier` under every token heard of.
+    ///
+    /// For a request to check everything: rust-analyzer then starts one check
+    /// per workspace, and a check of one of them — begun for a reason of its
+    /// own — is not yet the whole of what was asked for.
+    pub fn every_check_started_since(&self, earlier: &Self) -> bool {
+        self.started_since(earlier)
+            && self
+                .begun
+                .iter()
+                .all(|(token, begun)| *begun > earlier.begun.get(token).copied().unwrap_or(0))
+    }
+
+    /// Whether no check is in flight.
+    pub fn idle(&self) -> bool {
+        self.running.is_empty()
+    }
+
+    /// Whether a check begun since `earlier` has ended, with none still going
+    /// under any token.
     ///
     /// Not yet proof that the check ran to completion: rust-analyzer answers a
     /// new reason to check by ending the running check and beginning another
@@ -126,10 +197,19 @@ impl Flycheck {
     }
 
     /// From when on an idle rust-analyzer can be taken to have nothing left to
-    /// start: `grace` after it was last given a reason to check. `None` when
-    /// it never was.
-    pub fn quiet_from(&self, grace: Duration) -> Option<Instant> {
-        self.last_stir.map(|at| at + grace)
+    /// start: `grace` after it was last given a reason to check, and `restart`
+    /// after a check was last seen to end. `None` when neither ever happened.
+    ///
+    /// The two cover different delays. The first is rust-analyzer getting
+    /// round to a reason it was given while nothing has ended yet. The second
+    /// is the pause between a cancelled check's end and the beginning of the
+    /// check it made way for, however late rust-analyzer got round to the
+    /// reason for it: measured from the request alone, a cancellation acted on
+    /// late would pass for a check that ran to its end.
+    pub fn quiet_from(&self, grace: Duration, restart: Duration) -> Option<Instant> {
+        let after_stir = self.last_stir.map(|at| at + grace);
+        let after_end = self.last_end.map(|at| at + restart);
+        after_stir.max(after_end)
     }
 
     /// Whether rust-analyzer has yet to report a single check.
@@ -441,7 +521,7 @@ pub(super) fn handle_server_status(
     // one, cancelled to make way for its own, for the end of the check it
     // asked for.
     if quiescent && !was_quiescent {
-        flycheck.send_modify(|flycheck| flycheck.stir(Instant::now()));
+        flycheck.send_modify(|flycheck| flycheck.loaded(Instant::now()));
     }
 }
 
@@ -517,7 +597,7 @@ fn handle_progress(json_value: &Value, flycheck: &FlycheckProgress) {
     if token.starts_with(FLYCHECK_TOKEN) {
         match kind {
             "begin" => flycheck.send_modify(|flycheck| flycheck.begin(&token)),
-            "end" => flycheck.send_modify(|flycheck| flycheck.end(&token)),
+            "end" => flycheck.send_modify(|flycheck| flycheck.end(&token, Instant::now())),
             _ => {}
         }
     }
@@ -771,24 +851,103 @@ mod tests {
         assert_eq!(*flycheck.borrow(), Flycheck::default());
     }
 
+    #[test]
+    fn a_request_for_everything_has_started_once_every_workspace_s_check_has_begun() {
+        let flycheck = no_checks();
+        check_progress("rust-analyzer/flycheck/0", "begin", &flycheck);
+        check_progress("rust-analyzer/flycheck/1", "begin", &flycheck);
+        check_progress("rust-analyzer/flycheck/0", "end", &flycheck);
+        check_progress("rust-analyzer/flycheck/1", "end", &flycheck);
+        let when_asked = flycheck.borrow().clone();
+
+        check_progress("rust-analyzer/flycheck/1", "begin", &flycheck);
+        assert!(flycheck.borrow().started_since(&when_asked));
+        assert!(!flycheck.borrow().every_check_started_since(&when_asked));
+
+        check_progress("rust-analyzer/flycheck/0", "begin", &flycheck);
+        assert!(flycheck.borrow().every_check_started_since(&when_asked));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_load_forgets_the_workspaces_that_were_checked_before_it() {
+        let progress: ProgressMap = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let flycheck = no_checks();
+        check_progress("rust-analyzer/flycheck/0", "begin", &flycheck);
+        check_progress("rust-analyzer/flycheck/1", "begin", &flycheck);
+        check_progress("rust-analyzer/flycheck/0", "end", &flycheck);
+        check_progress("rust-analyzer/flycheck/1", "end", &flycheck);
+
+        // The workspace changed shape: one workspace is left.
+        handle_server_status(&status(false), &progress, &flycheck);
+        handle_server_status(&status(true), &progress, &flycheck);
+        let when_asked = flycheck.borrow().clone();
+
+        check_progress("rust-analyzer/flycheck/0", "begin", &flycheck);
+        assert!(
+            flycheck.borrow().every_check_started_since(&when_asked),
+            "a workspace that is gone must not be waited for"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_is_only_over_some_time_after_both_its_end_and_the_last_reason_for_one() {
+        let grace = Duration::from_millis(500);
+        let restart = Duration::from_millis(300);
+        let mut flycheck = Flycheck::default();
+        let asked = Instant::now();
+        flycheck.asked(asked);
+        flycheck.begin("rust-analyzer/flycheck/0");
+
+        // Ended soon: the time rust-analyzer has to act on the request decides.
+        flycheck.end(
+            "rust-analyzer/flycheck/0",
+            asked + Duration::from_millis(100),
+        );
+        assert_eq!(flycheck.quiet_from(grace, restart), Some(asked + grace));
+
+        // Ended late: the time another check has to follow the end decides.
+        let ended = asked + Duration::from_secs(5);
+        flycheck.end("rust-analyzer/flycheck/0", ended);
+        assert_eq!(flycheck.quiet_from(grace, restart), Some(ended + restart));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_save_counts_against_a_check_only_if_it_is_another_document_s_and_recent() {
+        let mut flycheck = Flycheck::default();
+        let start = Instant::now();
+        flycheck.saved("file:///a.rs", start);
+        flycheck.saved("file:///b.rs", start + Duration::from_secs(1));
+
+        assert!(flycheck.saved_another_since(start, "file:///a.rs"));
+        assert!(!flycheck.saved_another_since(start + Duration::from_secs(1), "file:///a.rs"));
+        // The document's own save asks for the very check that is wanted.
+        assert!(!flycheck.saved_another_since(start, "file:///b.rs"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn the_end_of_a_load_counts_as_a_reason_to_check_and_a_repeat_of_it_does_not() {
         let progress: ProgressMap = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         let flycheck = no_checks();
         let grace = Duration::from_millis(500);
-        assert_eq!(flycheck.borrow().quiet_from(grace), None);
+        assert_eq!(flycheck.borrow().quiet_from(grace, grace), None);
 
         handle_server_status(&status(false), &progress, &flycheck);
-        assert_eq!(flycheck.borrow().quiet_from(grace), None);
+        assert_eq!(flycheck.borrow().quiet_from(grace, grace), None);
 
         let loaded_at = Instant::now();
         handle_server_status(&status(true), &progress, &flycheck);
-        assert_eq!(flycheck.borrow().quiet_from(grace), Some(loaded_at + grace));
+        assert_eq!(
+            flycheck.borrow().quiet_from(grace, grace),
+            Some(loaded_at + grace)
+        );
 
         // rust-analyzer repeats its status; only the change starts a check.
         tokio::time::advance(Duration::from_secs(3)).await;
         handle_server_status(&status(true), &progress, &flycheck);
-        assert_eq!(flycheck.borrow().quiet_from(grace), Some(loaded_at + grace));
+        assert_eq!(
+            flycheck.borrow().quiet_from(grace, grace),
+            Some(loaded_at + grace)
+        );
     }
 
     #[test]

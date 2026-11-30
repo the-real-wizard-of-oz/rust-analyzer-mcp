@@ -7,6 +7,7 @@
 
 use super::direct::{scratch_crate, DirectServer};
 use serde_json::{json, Value};
+use std::time::{Duration, Instant};
 
 /// Two mutable borrows alive at once: an error only the compiler's borrow
 /// checker finds, which rust-analyzer's own analysis says nothing about.
@@ -310,5 +311,288 @@ fn callers_that_arrive_together_do_not_cancel_each_others_checks() {
     assert!(
         (1..=2).contains(&asked),
         "four callers set off {asked} check requests"
+    );
+}
+
+/// rust-analyzer gets round to the request late: the check that was running
+/// ends, cancelled, long after the request was sent, and only then does the
+/// one that was asked for begin.
+#[test]
+fn a_check_cancelled_late_is_not_taken_for_the_one_that_follows_it() {
+    let (dir, _lib) = scratch_crate();
+    let mut server = DirectServer::spawn_scripted(
+        dir.path(),
+        json!({
+            "quiescent_after_ms": 0,
+            "checks": { "runs": [
+                { "begin_after_ms": 10, "end_after_ms": 700 },
+                { "begin_after_ms": 60, "end_after_ms": 150, "publish": [published_error("E0499")] }
+            ] }
+        }),
+        &[],
+    );
+
+    let report = server.tool_payload(
+        "rust_analyzer_diagnostics",
+        json!({ "file_path": "src/lib.rs" }),
+    );
+
+    assert_eq!(error_codes(&report), ["E0499"], "{report}");
+    assert_eq!(report["complete"], true, "{report}");
+}
+
+/// With `check.workspace=false` rust-analyzer checks one package at a time,
+/// and a save of a document in another package takes the place of the check
+/// that was asked for.
+#[test]
+fn a_package_check_that_another_call_s_save_took_the_place_of_is_asked_for_again() {
+    let (dir, _lib) = scratch_crate();
+    std::fs::write(dir.path().join("src/other.rs"), "pub fn other() {}\n").unwrap();
+    let mut server = DirectServer::spawn_scripted_with_options(
+        dir.path(),
+        json!({
+            "quiescent_after_ms": 0,
+            "checks": {
+                "saves_check_too": true,
+                "newest_wins": true,
+                "publish_only_for": "/src/lib.rs",
+                "runs": [
+                    { "begin_after_ms": 50, "end_after_ms": 400, "publish": [published_error("E0499")] }
+                ]
+            }
+        }),
+        &["--config", "check.workspace=false"],
+        &[],
+    );
+
+    let diagnostics = server.start_tool(
+        "rust_analyzer_diagnostics",
+        json!({ "file_path": "src/lib.rs" }),
+    );
+    // While that check runs, another call opens a document of another
+    // package, and its save has rust-analyzer check that package instead.
+    std::thread::sleep(Duration::from_millis(200));
+    let other = server.start_tool(
+        "rust_analyzer_symbols",
+        json!({ "file_path": "src/other.rs" }),
+    );
+    let report = &server.finish_tools(&[diagnostics, other])[0];
+
+    assert_eq!(
+        error_codes(report),
+        ["E0499"],
+        "the check of the other package was taken for the one asked for: {report}"
+    );
+    assert_eq!(report["complete"], true, "{report}");
+    assert!(server.received_count("rust-analyzer/runFlycheck") >= 2);
+}
+
+#[test]
+fn callers_behind_a_check_that_outlasts_them_wait_no_longer_than_one_of_them_alone() {
+    let (dir, _lib) = scratch_crate();
+    let mut server = DirectServer::spawn_scripted(
+        dir.path(),
+        json!({
+            "quiescent_after_ms": 0,
+            "checks": { "runs": [{ "begin_after_ms": 10, "end_after_ms": null }] }
+        }),
+        &[("RUST_ANALYZER_MCP_REQUEST_TIMEOUT_SECS", "2")],
+    );
+    let ask = (
+        "rust_analyzer_diagnostics",
+        json!({ "file_path": "src/lib.rs" }),
+    );
+
+    let asked = Instant::now();
+    let reports = server.tool_payloads_at_once(&[ask.clone(), ask.clone(), ask]);
+    let took = asked.elapsed();
+
+    for report in &reports {
+        assert_eq!(report["complete"], false, "{report}");
+        assert!(report["note"].is_string(), "{report}");
+    }
+    // Each on its own would be given up on after the two seconds; one after
+    // the other, each waiting the full time once its turn came, takes six.
+    assert!(
+        took < Duration::from_millis(4500),
+        "three callers took {took:?} between them"
+    );
+}
+
+#[test]
+fn a_reload_that_begins_while_a_check_fails_to_start_is_not_answered_with_more_requests() {
+    let (dir, _lib) = scratch_crate();
+    // No check is ever reported, and a second after the load the workspace is
+    // loading again.
+    let mut server = DirectServer::spawn_scripted(
+        dir.path(),
+        json!({ "quiescent_after_ms": 0, "loading_again_after_ms": 1000 }),
+        &[],
+    );
+
+    let report = server.tool_payload(
+        "rust_analyzer_diagnostics",
+        json!({ "file_path": "src/lib.rs" }),
+    );
+
+    assert_eq!(report["complete"], false, "{report}");
+    assert!(
+        report["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("still loading")),
+        "a workspace that went back to loading must be named: {report}"
+    );
+    assert_eq!(
+        server.received_count("rust-analyzer/runFlycheck"),
+        1,
+        "a check was asked for while rust-analyzer was loading"
+    );
+}
+
+#[test]
+fn a_file_changed_again_while_it_was_checked_is_not_reported_as_checked() {
+    let (dir, lib) = scratch_crate();
+    let mut server = DirectServer::spawn_scripted(
+        dir.path(),
+        json!({
+            "quiescent_after_ms": 0,
+            "checks": { "runs": [
+                { "begin_after_ms": 20, "end_after_ms": 900, "publish": [published_error("E0499")] }
+            ] }
+        }),
+        &[],
+    );
+
+    let diagnostics = server.start_tool(
+        "rust_analyzer_diagnostics",
+        json!({ "file_path": "src/lib.rs" }),
+    );
+    // The file changes on disk while its check runs, and another call makes
+    // the server notice.
+    std::thread::sleep(Duration::from_millis(300));
+    std::fs::write(&lib, format!("{CLEAN}\npub fn more() {{}}\n")).unwrap();
+    let other = server.start_tool(
+        "rust_analyzer_symbols",
+        json!({ "file_path": "src/lib.rs" }),
+    );
+    let report = &server.finish_tools(&[diagnostics, other])[0];
+
+    assert_eq!(
+        report["complete"], false,
+        "the check saw the file as it was before the change: {report}"
+    );
+    assert!(report["note"].is_string(), "{report}");
+}
+
+#[test]
+fn checks_turned_off_in_the_older_spelling_are_not_asked_for_either() {
+    let (dir, _lib) = scratch_crate();
+    let mut server = DirectServer::spawn_scripted_with_options(
+        dir.path(),
+        json!({
+            "quiescent_after_ms": 0,
+            "checks": { "runs": [{ "begin_after_ms": 10, "end_after_ms": 10 }] }
+        }),
+        &["--config", "checkOnSave.enable=false"],
+        &[],
+    );
+
+    let report = server.tool_payload(
+        "rust_analyzer_diagnostics",
+        json!({ "file_path": "src/lib.rs" }),
+    );
+
+    assert_eq!(server.received_count("rust-analyzer/runFlycheck"), 0);
+    assert!(
+        report["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("turned off")),
+        "an answer without the compiler's diagnostics must say so: {report}"
+    );
+}
+
+#[test]
+fn a_rust_analyzer_that_dies_during_the_check_fails_the_call_with_its_exit() {
+    let (dir, _lib) = scratch_crate();
+    let scenario = json!({
+        "quiescent_after_ms": 0,
+        "checks": { "runs": [{ "begin_after_ms": 10, "die_after_ms": 200 }] }
+    });
+
+    let mut server = DirectServer::spawn_scripted(dir.path(), scenario.clone(), &[]);
+    let error = server.tool_error(
+        "rust_analyzer_diagnostics",
+        json!({ "file_path": "src/lib.rs" }),
+    );
+    assert!(
+        error.contains("rust-analyzer process exited"),
+        "a dead rust-analyzer must not read as a clean file: {error}"
+    );
+
+    let mut server = DirectServer::spawn_scripted(dir.path(), scenario, &[]);
+    let error = server.tool_error("rust_analyzer_workspace_diagnostics", json!({}));
+    assert!(
+        error.contains("rust-analyzer process exited"),
+        "a dead rust-analyzer must not read as a clean workspace: {error}"
+    );
+}
+
+/// Four files, four callers at once.
+fn four_callers(server: &mut DirectServer, dir: &std::path::Path) -> Vec<Value> {
+    let files = ["src/lib.rs", "src/a.rs", "src/b.rs", "src/c.rs"];
+    for file in &files[1..] {
+        std::fs::write(dir.join(file), "pub fn here() {}\n").unwrap();
+    }
+    let calls: Vec<(&str, Value)> = files
+        .iter()
+        .map(|file| ("rust_analyzer_diagnostics", json!({ "file_path": file })))
+        .collect();
+    server.tool_payloads_at_once(&calls)
+}
+
+#[test]
+fn a_check_of_the_whole_workspace_serves_callers_on_different_files() {
+    let (dir, _lib) = scratch_crate();
+    let mut server = DirectServer::spawn_scripted(
+        dir.path(),
+        json!({
+            "quiescent_after_ms": 0,
+            "checks": { "runs": [{ "begin_after_ms": 20, "end_after_ms": 300 }] }
+        }),
+        &[],
+    );
+
+    for report in four_callers(&mut server, dir.path()) {
+        assert_eq!(report["complete"], true, "{report}");
+    }
+    // One check for whoever asked first, and at most one more for those who
+    // arrived while it was already under way and so may postdate its start.
+    let asked = server.received_count("rust-analyzer/runFlycheck");
+    assert!(
+        (1..=2).contains(&asked),
+        "four callers on four files set off {asked} check requests"
+    );
+}
+
+#[test]
+fn package_checks_serve_only_the_file_each_was_asked_for() {
+    let (dir, _lib) = scratch_crate();
+    let mut server = DirectServer::spawn_scripted_with_options(
+        dir.path(),
+        json!({
+            "quiescent_after_ms": 0,
+            "checks": { "runs": [{ "begin_after_ms": 20, "end_after_ms": 100 }] }
+        }),
+        &["--config", "check.workspace=false"],
+        &[],
+    );
+
+    for report in four_callers(&mut server, dir.path()) {
+        assert_eq!(report["complete"], true, "{report}");
+    }
+    let asked = server.received_count("rust-analyzer/runFlycheck");
+    assert!(
+        asked >= 4,
+        "a check of one file's package was taken to cover another file: {asked} request(s) for four files"
     );
 }

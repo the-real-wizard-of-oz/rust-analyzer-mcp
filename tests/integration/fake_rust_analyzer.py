@@ -7,6 +7,9 @@ beyond that comes from the JSON in $FAKE_RA_SCENARIO:
 
   quiescent_after_ms  number | null   when to report the workspace as loaded;
                                       null (default) means never
+  loading_again_after_ms  number      when to report the workspace as loading
+                                      again, the way a reload does; absent
+                                      means never
   responses           {method: [step, ...]}
                                       what to do with each request of a method,
                                       one step per request; the last step repeats.
@@ -29,11 +32,27 @@ beyond that comes from the JSON in $FAKE_RA_SCENARIO:
                                          "publish": [diagnostic, ...]}
                                                                 published just
                                                                 before the end
+                                      A run can carry "die_after_ms": n instead
+                                      of an end: the process exits that long
+                                      after the check began.
                                       Several runs play one after the other, the
                                       way a cancelled check is followed by the
                                       one it made way for. Diagnostics are
                                       published for the document the request
-                                      names, or for "uri" when it names none.
+                                      names; when it names none, for "uri", or
+                                      without that for every document opened.
+                                      Further keys of "checks":
+                                        "saves_check_too": true
+                                            a save sets off a check of the saved
+                                            document, as a request for one does
+                                        "newest_wins": true
+                                            a check set off while another is in
+                                            flight ends that one at once, with
+                                            nothing published, and takes its
+                                            place: one package checked at a time
+                                        "publish_only_for": "suffix"
+                                            only a check of a document whose URI
+                                            ends like this publishes anything
 
 Requests without a scripted step are answered with `null` (`initialize` with
 empty capabilities). Every message
@@ -86,25 +105,66 @@ def check_progress(kind):
 
 
 check_lock = threading.Lock()
+opened = []
+# Counts the checks set off; with "newest_wins" only the latest goes on.
+newest = [0]
+
+
+def superseded(mine):
+    return scenario["checks"].get("newest_wins") and newest[0] != mine
+
+
+def pause(ms, mine):
+    """Sleeps `ms`, or less when the check was superseded. True if it was."""
+    until = time.time() + ms / 1000.0
+    while time.time() < until:
+        if superseded(mine):
+            return True
+        time.sleep(0.005)
+    return superseded(mine)
+
+
+def publish(uri, diagnostics):
+    send({
+        "jsonrpc": "2.0",
+        "method": "textDocument/publishDiagnostics",
+        "params": {"uri": uri, "diagnostics": diagnostics},
+    })
+
+
+def play_runs(uri, mine):
+    checks = scenario["checks"]
+    targets = [uri] if uri else ([checks["uri"]] if checks.get("uri") else list(opened))
+    only_for = checks.get("publish_only_for")
+    for run in checks.get("runs", []):
+        if pause(run.get("begin_after_ms", 0), mine):
+            return
+        check_progress("begin")
+        if "die_after_ms" in run:
+            time.sleep(run["die_after_ms"] / 1000.0)
+            sys.stderr.write("the check took rust-analyzer down with it\n")
+            sys.stderr.flush()
+            os._exit(101)
+        if run.get("end_after_ms") is None:
+            return
+        if pause(run["end_after_ms"], mine):
+            check_progress("end")  # cancelled: over, with nothing to show
+            return
+        if "publish" in run:
+            for target in targets:
+                if only_for is None or target.endswith(only_for):
+                    publish(target, run["publish"])
+        check_progress("end")
 
 
 def run_checks(uri):
-    checks = scenario["checks"]
-    uri = uri or checks.get("uri")
-    with check_lock:
-        for run in checks.get("runs", []):
-            time.sleep(run.get("begin_after_ms", 0) / 1000.0)
-            check_progress("begin")
-            if run.get("end_after_ms") is None:
-                return
-            time.sleep(run["end_after_ms"] / 1000.0)
-            if "publish" in run and uri:
-                send({
-                    "jsonrpc": "2.0",
-                    "method": "textDocument/publishDiagnostics",
-                    "params": {"uri": uri, "diagnostics": run["publish"]},
-                })
-            check_progress("end")
+    newest[0] += 1
+    mine = newest[0]
+    if scenario["checks"].get("newest_wins"):
+        play_runs(uri, mine)
+    else:
+        with check_lock:
+            play_runs(uri, mine)
 
 
 def read_message():
@@ -138,13 +198,21 @@ while True:
     log({"received": method, "params": message.get("params")})
 
     if "id" not in message:
+        document = (message.get("params") or {}).get("textDocument") or {}
         if method == "initialized":
             send_status(False)
             delay = scenario.get("quiescent_after_ms")
             if delay is not None:
                 threading.Timer(delay / 1000.0, send_status, args=(True,)).start()
-        elif method == "rust-analyzer/runFlycheck" and "checks" in scenario:
-            document = (message.get("params") or {}).get("textDocument") or {}
+            again = scenario.get("loading_again_after_ms")
+            if again is not None:
+                threading.Timer(again / 1000.0, send_status, args=(False,)).start()
+        elif method == "textDocument/didOpen":
+            opened.append(document.get("uri"))
+        elif "checks" in scenario and (
+            method == "rust-analyzer/runFlycheck"
+            or (method == "textDocument/didSave" and scenario["checks"].get("saves_check_too"))
+        ):
             threading.Thread(target=run_checks, args=(document.get("uri"),), daemon=True).start()
         elif method == "exit":
             break

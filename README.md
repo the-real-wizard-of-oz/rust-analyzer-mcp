@@ -182,7 +182,7 @@ in milliseconds.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `RUST_ANALYZER_MCP_REQUEST_TIMEOUT_SECS` | `120` | Longest one request to rust-analyzer may take, the times it is asked again after "content modified" included, and the longest a diagnostics call waits for its cargo check. A request that runs out of time is cancelled in rust-analyzer. |
+| `RUST_ANALYZER_MCP_REQUEST_TIMEOUT_SECS` | `120` | Longest one request to rust-analyzer may take, the times it is asked again after "content modified" included. A request that runs out of time is cancelled in rust-analyzer. Also the longest a diagnostics call waits for its cargo check, the wait for the checks of the callers before it included; with the wait for the workspace to load before that and rust-analyzer's own analysis asked for after it, one diagnostics call can take up to the load wait plus twice this. |
 | `RUST_ANALYZER_MCP_WORKSPACE_LOAD_WAIT_SECS` | `120` | Longest a tool call waits for the workspace to load. `0` turns the wait off: tools answer from whatever is loaded. |
 
 Both are whole seconds and capped at one week. Shutting a rust-analyzer down on
@@ -249,8 +249,8 @@ path (one with a host part) is refused.
 
 Both answers carry `complete`. It is `false`, with a `note` saying why, when the report may be
 missing something: the workspace was still loading, the cargo check had not finished within the
-request timeout, or rust-analyzer never started it. An empty list with `"complete": false` does
-not mean the code compiles; ask again.
+request timeout, rust-analyzer never started it, or a file was seen to change while the check
+ran. An empty list with `"complete": false` does not mean the code compiles; ask again.
 
 What the check costs is rust-analyzer's `check.*` settings' to decide, and on a large workspace
 worth deciding (see [Command Line and rust-analyzer Settings](#command-line-and-rust-analyzer-settings)):
@@ -259,14 +259,25 @@ worth deciding (see [Command Line and rust-analyzer Settings](#command-line-and-
   takes cargo's build lock, so it waits for a build that is running there and a build started
   meanwhile waits for it. `--config cargo.targetDir=true` gives rust-analyzer a directory of
   its own, at the price of a second set of build artifacts.
-- By default it covers the whole workspace. `--config check.workspace=false` narrows a
-  `diagnostics` call to the package of the file asked about. rust-analyzer then has no check
-  of the whole workspace to offer, so `workspace_diagnostics` runs none: it reports what the
-  checks of single packages said so far, with `"complete": false`.
+- By default it covers everything: a `diagnostics` call has every workspace rust-analyzer
+  holds checked, whatever the file asked about, and that one check also serves the callers
+  that were waiting for other files. `--config check.workspace=false` narrows a `diagnostics`
+  call to the package of the file asked about. rust-analyzer then checks one package at a
+  time: a file of another package opened by another call takes the check's place, and the
+  call asks for its own again. It also has no check of the whole workspace to offer, so
+  `workspace_diagnostics` runs none: it reports what the checks of single packages said so
+  far, with `"complete": false`.
 - `--config checkOnSave=false` turns cargo checks off altogether. No check is asked for then;
   the answers hold only what rust-analyzer works out itself, and a `note` says so.
 - Callers that arrive while a check is under way wait for it instead of restarting it; one
-  more check follows only for those whose code it may not have seen.
+  more check follows only for those whose code it may not have seen. A caller's time runs
+  from its arrival, not from its turn: behind a check that outlasts it, it answers
+  `"complete": false` when its own time is up, and leaves the check running for those after
+  it.
+- A check counts as over 0.3 s after it was last seen to end, and no sooner than 0.5 s after
+  rust-analyzer was last given a reason to start one. rust-analyzer ends a running check
+  whenever it has a reason for a new one and begins that a moment later, and only the pause
+  tells the two apart. Every diagnostics call therefore takes at least half a second.
 - **`hover`** — Hover documentation/type info. Markdown capped at ~5 KB by default,
   `verbose=true` removes the cap.
 - **`inlay_hints`** — Inferred-type and parameter-name hints for a range.

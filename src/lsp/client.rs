@@ -89,6 +89,10 @@ pub struct RustAnalyzerClient {
     pub(super) gave_up_on_checks: AtomicBool,
     /// Numbers the cargo checks asked for on behalf of a diagnostics call.
     pub(super) checks_asked: AtomicU64,
+    /// Counts the times the code was seen to change under rust-analyzer: a
+    /// document found changed or gone on disk. A cargo check that was under
+    /// way then has not seen the code as it is now.
+    pub(super) code_changes: AtomicU64,
     /// Held by the one caller that is asking for a cargo check and waiting for
     /// it: a second request would end the first caller's check to start its
     /// own. Holds what the checks that ran to their end covered, so a caller
@@ -123,6 +127,7 @@ impl RustAnalyzerClient {
             flycheck: Arc::new(tokio::sync::watch::channel(Flycheck::default()).0),
             gave_up_on_checks: AtomicBool::new(false),
             checks_asked: AtomicU64::new(0),
+            code_changes: AtomicU64::new(0),
             check_turn: Mutex::new(FinishedChecks::default()),
             process_died: Arc::new(AtomicBool::new(false)),
             stderr_tail: StderrTail::default(),
@@ -699,6 +704,8 @@ impl RustAnalyzerClient {
         state.mtime = mtime;
         drop(open_docs);
 
+        self.code_changes.fetch_add(1, Ordering::AcqRel);
+
         // Old diagnostics are now stale for this content.
         self.diagnostics.lock().await.remove(uri);
 
@@ -782,7 +789,7 @@ impl RustAnalyzerClient {
         // A save makes rust-analyzer restart its cargo check; whoever is
         // waiting for a check has to know that one may be about to begin.
         self.flycheck
-            .send_modify(|flycheck| flycheck.stir(tokio::time::Instant::now()));
+            .send_modify(|flycheck| flycheck.saved(uri, tokio::time::Instant::now()));
         let params = json!({ "textDocument": { "uri": uri } });
         self.send_notification("textDocument/didSave", Some(params))
             .await
@@ -895,6 +902,7 @@ impl RustAnalyzerClient {
         if !removed {
             return Ok(());
         }
+        self.code_changes.fetch_add(1, Ordering::AcqRel);
         self.diagnostics.lock().await.remove(uri);
         let params = json!({
             "textDocument": { "uri": uri }

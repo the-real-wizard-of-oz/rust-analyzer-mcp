@@ -2,7 +2,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use tracing::debug;
 
-use super::{client::RustAnalyzerClient, error::LspError};
+use super::{checks::Published, client::RustAnalyzerClient, error::LspError};
 
 /// Coerce an `LspError` to `Ok(null)` when the predicate matches (used to
 /// turn "no symbol here" into a lookup miss the LLM can recognize), otherwise
@@ -151,10 +151,11 @@ impl RustAnalyzerClient {
     /// rust-analyzer does not offer `workspace/diagnostic`, so in practice
     /// this is put together here: what a cargo check published about any file,
     /// opened or not, and for the open documents rust-analyzer's own analysis
-    /// asked for afresh. It reports what there is; whether a check has seen
-    /// the code as it is now is the caller's business, see
+    /// asked for afresh. `published` is the first of the two, read by the
+    /// caller at the moment it knew the check to be over; whether that check
+    /// has seen the code as it is now is the caller's business as well, see
     /// [`Self::fresh_workspace_diagnostics`].
-    pub async fn workspace_diagnostics(&self) -> Result<Value> {
+    pub(super) async fn workspace_diagnostics(&self, published: Published) -> Result<Value> {
         let params = json!({
             "identifier": "rust-analyzer",
             "previousResultId": null
@@ -177,19 +178,23 @@ impl RustAnalyzerClient {
 
                 // A document that cannot be asked about fails the report: left
                 // out, it would look like a document with nothing wrong.
-                let of_open_documents = futures::future::try_join_all(
-                    open_uris.iter().map(|uri| self.current_diagnostics(uri)),
-                )
-                .await?;
+                let of_open_documents =
+                    futures::future::try_join_all(open_uris.iter().map(|uri| {
+                        self.analysed_and_published(
+                            uri,
+                            published.get(uri).cloned().unwrap_or_default(),
+                        )
+                    }))
+                    .await?;
 
                 let mut all_diagnostics = serde_json::Map::new();
                 for (uri, diagnostics) in open_uris.into_iter().zip(of_open_documents) {
                     all_diagnostics.insert(uri, diagnostics);
                 }
                 // A cargo check reports on files nobody opened, too.
-                for (uri, diagnostics) in self.diagnostics.lock().await.iter() {
-                    if !all_diagnostics.contains_key(uri) {
-                        all_diagnostics.insert(uri.clone(), json!(diagnostics));
+                for (uri, diagnostics) in published {
+                    if !all_diagnostics.contains_key(&uri) {
+                        all_diagnostics.insert(uri, json!(diagnostics));
                     }
                 }
 

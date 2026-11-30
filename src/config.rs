@@ -38,7 +38,17 @@ pub const FLYCHECK_REQUEST_ATTEMPTS: usize = 5;
 /// is taken to have none left to start. rust-analyzer answers a save or a check
 /// request by ending the running check and beginning another a moment later;
 /// seen from outside, that pause is indistinguishable from a finished check.
+/// Measured from the request, so it only covers a rust-analyzer that gets
+/// round to the request in that time; for one that does not, see
+/// [`FLYCHECK_RESTART_WINDOW_MILLIS`].
 pub const FLYCHECK_RESTART_GRACE_MILLIS: u64 = 500;
+
+/// How long after a check was seen to end it is taken to have run to its end.
+/// A check that was cancelled to make way for another ends the same way, and
+/// the other begins a moment later: rust-analyzer collects the reasons to
+/// check for 50 ms before it starts one. Several times that, so that a busy
+/// machine does not turn a cancelled check into a finished one.
+pub const FLYCHECK_RESTART_WINDOW_MILLIS: u64 = 300;
 
 /// Key in the progress map under which rust-analyzer's
 /// `experimental/serverStatus` `quiescent` flag is tracked.
