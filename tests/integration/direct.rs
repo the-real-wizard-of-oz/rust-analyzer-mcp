@@ -218,6 +218,20 @@ impl DirectServer {
         answers.into_iter().flatten().collect()
     }
 
+    /// The whole JSON-RPC response of the call started under `id`, error or
+    /// not, or `None` when none arrives within `limit`.
+    pub fn response_within(&mut self, id: u64, limit: Duration) -> Option<Value> {
+        let until = std::time::Instant::now() + limit;
+        loop {
+            let left = until.checked_duration_since(std::time::Instant::now())?;
+            let message = self.responses.recv_timeout(left).ok()?;
+            if message.get("id").and_then(Value::as_u64) == Some(id) {
+                return Some(message);
+            }
+            self.set_aside.push(message);
+        }
+    }
+
     /// The whole JSON-RPC responses of the calls started under `ids`, in that
     /// order, errors included.
     pub fn responses_of(&mut self, ids: &[u64]) -> Vec<Value> {

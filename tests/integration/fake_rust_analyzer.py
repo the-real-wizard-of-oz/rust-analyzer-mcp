@@ -54,9 +54,17 @@ beyond that comes from the JSON in $FAKE_RA_SCENARIO:
                                             only a check of a document whose URI
                                             ends like this publishes anything
 
+  stop_reading_after  method          once a message of this method arrived,
+                                      nothing more is read from stdin and
+                                      nothing is answered: a process that is
+                                      alive and no longer listens, so that
+                                      whatever is written to it piles up in
+                                      the pipe until a writer blocks
+
 Requests without a scripted step are answered with `null` (`initialize` with
 empty capabilities). Every message
-received, and each status sent, is appended to $FAKE_RA_LOG as one JSON line.
+received, and each status sent, is appended to $FAKE_RA_LOG as one JSON line,
+after a first line with the process id.
 """
 import json
 import os
@@ -74,6 +82,9 @@ def log(entry):
     if log_path:
         with open(log_path, "a") as f:
             f.write(json.dumps(entry) + "\n")
+
+
+log({"started": os.getpid()})
 
 
 def send(message):
@@ -196,6 +207,8 @@ while True:
     if method is None:
         continue  # an answer to one of our own requests; none are sent
     log({"received": method, "params": message.get("params")})
+    if scenario.get("stop_reading_after") == method:
+        threading.Event().wait()
 
     if "id" not in message:
         document = (message.get("params") or {}).get("textDocument") or {}

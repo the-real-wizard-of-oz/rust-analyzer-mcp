@@ -95,6 +95,11 @@ pub fn workspace_load_wait() -> Duration {
 /// it served stays locked until then.
 pub const GRACEFUL_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 
+/// How long telling rust-analyzer to stop working on a request may take once
+/// the caller's time is up. The caller is held for it, and a rust-analyzer
+/// that has stopped reading would hold it for good.
+pub const CANCEL_WRITE_LIMIT_MILLIS: u64 = 1000;
+
 /// How many of rust-analyzer's last stderr lines are kept to explain an exit.
 pub const STDERR_TAIL_LINES: usize = 20;
 
