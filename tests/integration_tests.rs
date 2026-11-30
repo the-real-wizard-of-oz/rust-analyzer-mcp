@@ -1,6 +1,7 @@
 mod integration {
     mod cancellation;
     mod diagnostics;
+    mod edit_positions;
     mod ipc_retry;
     mod mcp_server_test;
     mod restart;

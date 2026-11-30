@@ -8,14 +8,17 @@
 //! Two safety constraints:
 //! - Every edit URI must resolve to a path inside `workspace_root` — guards against an upstream
 //!   that returns edits for files outside the project.
-//! - Position offsets are computed assuming UTF-8 byte offsets within the line text. LSP's default
-//!   position encoding is UTF-16, but for the ASCII-identifier `mod`/`use` edits that
-//!   `willRenameFiles` produces this is indistinguishable in practice; the
-//!   `apply_workspace_edit_str` unit tests cover the byte-offset path directly.
+//! - An edit must point into the file as it is on disk. A position on a line the file does not
+//!   have means the edit was worked out from other content, so it is refused rather than moved to
+//!   the nearest place that exists.
+//!
+//! Columns are UTF-16 code units, as the LSP counts them; see [`crate::position`].
 
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 use std::path::Path;
+
+use crate::position::byte_offset;
 
 #[derive(Debug, Default, serde::Serialize)]
 pub(super) struct ApplyReport {
@@ -191,31 +194,18 @@ fn collect_edits(edit: &Value) -> Vec<EditOp> {
     Vec::new()
 }
 
-/// LSP `Position { line, character }` → byte offset into `text`. `character` is
-/// interpreted as a count of `chars` within the line; this matches UTF-8
-/// byte-offset positions for the ASCII edits we expect from
-/// `willRenameFiles`. Returns `None` if the position points past EOF.
+/// LSP `Position { line, character }` → byte offset into `text`, with
+/// `character` counted in UTF-16 code units. Returns `None` if the position is
+/// on a line past the end of the text; a column past the end of its line gives
+/// the end of that line.
 fn position_to_byte(text: &str, line: u32, character: u32) -> Option<usize> {
-    let mut byte_offset = 0usize;
-    let mut current_line = 0u32;
-    for line_text in text.split_inclusive('\n') {
-        if current_line == line {
-            let trimmed = line_text.strip_suffix('\n').unwrap_or(line_text);
-            let char_byte = trimmed
-                .char_indices()
-                .nth(character as usize)
-                .map(|(b, _)| b)
-                .unwrap_or(trimmed.len());
-            return Some(byte_offset + char_byte);
-        }
-        byte_offset += line_text.len();
-        current_line += 1;
+    let line_count = text.split_inclusive('\n').count() as u32;
+    // One past the last line, column 0, is how a range ending at EOF is spelled.
+    let at_eof = line == line_count && character == 0;
+    if line >= line_count && !at_eof {
+        return None;
     }
-    // Position at EOF (one past last line, character 0) is valid.
-    if current_line == line && character == 0 {
-        return Some(text.len());
-    }
-    None
+    Some(byte_offset(text, line, character))
 }
 
 #[cfg(test)]
@@ -274,6 +264,38 @@ mod tests {
         ];
         let out = apply_workspace_edit_str(src, &edits).unwrap();
         assert_eq!(out, "use crate::AA; use crate::BB;\n");
+    }
+
+    #[test]
+    fn apply_str_counts_columns_in_utf16_code_units() {
+        // `ü` is one code unit, `🦀` is two: `foo` starts at column 14, which is
+        // character 13 and byte 17.
+        let src = "/* ü🦀 */ mod foo;\n";
+        let edits = vec![json!({
+            "range": {
+                "start": { "line": 0, "character": 14 },
+                "end": { "line": 0, "character": 17 }
+            },
+            "newText": "bar"
+        })];
+        let out = apply_workspace_edit_str(src, &edits).unwrap();
+        assert_eq!(out, "/* ü🦀 */ mod bar;\n");
+    }
+
+    #[test]
+    fn apply_str_refuses_an_edit_on_a_line_the_file_does_not_have() {
+        let src = "mod foo;\n";
+        let edits = vec![json!({
+            "range": {
+                "start": { "line": 7, "character": 0 },
+                "end": { "line": 7, "character": 3 }
+            },
+            "newText": "bar"
+        })];
+        let error = apply_workspace_edit_str(src, &edits)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("out of range"), "{error}");
     }
 
     #[test]
