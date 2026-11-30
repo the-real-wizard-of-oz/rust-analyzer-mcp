@@ -242,7 +242,11 @@ In a multi-workspace setup every tool accepts an optional `workspace_id` argumen
 
 - **`workspace_symbol`** — Fuzzy name search across the workspace. Output:
   `{ symbols, total, returned, next_cursor? }`. Default page size 100, cap 1000. Identical
-  entries are deduplicated on `(name, containerName, location)`.
+  entries are deduplicated on `(name, containerName, location)`. It is for finding a
+  symbol you can name, not for proving one absent or counting anything: the match is fuzzy,
+  rust-analyzer answers with only its best-scoring matches (128 unless configured otherwise),
+  and it searches its index, not the text of the files. `get_type_by_name` is built on it and
+  shares these limits.
 - **`symbols`** — Document symbols for a single file. By default flattens nested members to
   `child_count` and paginates the top-level list (default 100, cap 1000); `verbose=true` keeps
   full subtrees. Output: `{ symbols, total_top_level, returned, verbose, next_cursor? }`.

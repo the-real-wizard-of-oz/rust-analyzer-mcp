@@ -284,7 +284,7 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_workspace_symbol",
-            "Search for symbols across the entire workspace by name (fuzzy match). Returns { symbols, total, returned, next_cursor? }. Default page size is 100; pass cursor (from a previous next_cursor) to fetch the next page, limit to override page size, or verbose=true to retrieve all matches up to a 1000-item cap. Cursors are best-effort opaque indices and may become stale across re-analysis.",
+            "Search the whole workspace for symbols by name and get the position of each one. DISCOVERY, NOT A CENSUS: the query is matched fuzzily (its letters need only appear in order), rust-analyzer scores the matches and answers with only the best ones (128 unless configured otherwise), and it searches its own index rather than the text of the files. So a symbol missing from these results is NOT evidence that it does not exist, `total` counts what rust-analyzer answered with rather than what exists, and unrelated symbols that match on scattered letters are expected. Use it to find a symbol you can name; never to prove one absent, and never to count anything. Returns { symbols, total, returned, next_cursor? }. Default page size is 100; pass cursor (from a previous next_cursor) to fetch the next page, limit to override page size, or verbose=true to retrieve everything rust-analyzer answered with, up to a 1000-item cap. Cursors are best-effort opaque indices and may become stale across re-analysis.",
             json!({
                 "type": "object",
                 "properties": {
@@ -418,7 +418,7 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_get_type_by_name",
-            "Look up a type or item by its name path without needing a file/position. Accepts a `name` like \"Calculator\" or \"crate::auth::User\" or \"serde_json::Value\". Resolves via workspace_symbol on the last segment, filters to entries whose container matches the path prefix, then runs hover + type_definition on the first match. Returns { matches: [...up to 10 candidates], total, shown, primary?: { hover, type_definition, location, errors? } }. The `primary` block is omitted when no match is found; a part of it that rust-analyzer failed to answer is null and named in its `errors`. Useful for code generation: \"can I use X, what methods does it have?\" without already knowing where it's defined.",
+            "Look up a type or item by its name path without needing a file/position. Accepts a `name` like \"Calculator\" or \"crate::auth::User\" or \"serde_json::Value\". Resolves via workspace_symbol on the last segment, filters to entries whose container matches the path prefix, then runs hover + type_definition on the first match. Returns { matches: [...up to 10 candidates], total, shown, primary?: { hover, type_definition, location, errors? } }. The `primary` block is omitted when no match is found; a part of it that rust-analyzer failed to answer is null and named in its `errors`. Useful for code generation: \"can I use X, what methods does it have?\" without already knowing where it's defined. It is built on the workspace symbol search and shares its limits: no match is not evidence that the item does not exist, and `total` is not a count of what exists.",
             json!({
                 "type": "object",
                 "properties": {
