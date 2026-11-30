@@ -1,5 +1,6 @@
 mod integration {
     mod cancellation;
+    mod command_line;
     mod diagnostics;
     mod edit_positions;
     mod handshake;
