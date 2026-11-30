@@ -70,7 +70,7 @@ impl IpcClient {
             _ => return Err(anyhow::anyhow!("Unknown project type: {}", project_type)),
         };
 
-        let sock_path = socket_path(project_type);
+        let sock_path = socket_path(project_type, &workspace_path);
 
         // Try to connect to existing server
         if let Ok(client) = Self::connect(&sock_path, workspace_path.clone()) {

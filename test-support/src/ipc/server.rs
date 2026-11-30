@@ -20,7 +20,7 @@ type SharedPipes = Arc<Mutex<(ChildStdin, BufReader<ChildStdout>)>>;
 
 /// Start a standalone MCP server process that listens on Unix socket
 pub fn start_server(workspace_path: &Path, project_type: &str) -> Result<()> {
-    let socket_path = socket_path(project_type);
+    let socket_path = socket_path(project_type, workspace_path);
 
     // Bind before the expensive rust-analyzer startup: the bound socket is what arbitrates
     // between daemons racing to serve the same project type. Losers exit quietly, and clients'
@@ -38,7 +38,12 @@ pub fn start_server(workspace_path: &Path, project_type: &str) -> Result<()> {
         }
         Err(e) => return Err(e.into()),
     };
-    eprintln!("MCP server listening on {:?}", socket_path);
+    // The socket's name does not say whose it is, so the log has to.
+    eprintln!(
+        "MCP server for {project_type} on {} listening on {}",
+        workspace_path.display(),
+        socket_path.display()
+    );
 
     // Start rust-analyzer process
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
@@ -397,23 +402,88 @@ fn wait_for_ready(
     Ok(())
 }
 
-/// Where the daemon for `project_type` listens.
+/// Where the daemon for `project_type` on `workspace_path` listens.
 ///
-/// The directory is named as briefly as it can stand being: a unix socket's path has to fit in
-/// `sun_path`, which is 104 bytes on macOS including the terminator, and a temporary directory
-/// there is already about half of that (`/var/folders/xx/<26 characters>/T/`). Spelling the
-/// directory out in full put the longest project's socket at exactly 104 bytes, and every test
-/// using it failed to reach a daemon that could never bind.
-pub fn socket_path(project_type: &str) -> PathBuf {
+/// A unix socket's path has to fit in `sun_path`: 108 bytes on Linux and 104 on macOS, both
+/// including the terminator, and a temporary directory on macOS is already about half of that
+/// (`/var/folders/xx/<26 characters>/T/`). So the directory is named as briefly as it can
+/// stand being, and the file is named by a fixed-length key instead of by the project type,
+/// whose length would otherwise decide which tests can reach a daemon at all.
+///
+/// The workspace is part of the key because the directory is shared by everything on the
+/// machine: two checkouts running their tests at the same time must each get a daemon that
+/// runs their own server on their own workspace, not whichever started first.
+pub fn socket_path(project_type: &str, workspace_path: &Path) -> PathBuf {
     let socket_dir = std::env::temp_dir().join("ra-mcp-socks");
     let _ = fs::create_dir_all(&socket_dir);
-    socket_dir.join(format!("{}.sock", project_type))
+    socket_dir.join(format!(
+        "{:012x}.sock",
+        socket_key(project_type, workspace_path)
+    ))
+}
+
+/// 48 bits of FNV-1a over the project type and the workspace path. Written out rather than
+/// taken from `std::hash`, whose output is not promised to agree between the test binary and
+/// the daemon, and both have to arrive at the same path.
+fn socket_key(project_type: &str, workspace_path: &Path) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    let workspace = workspace_path.as_os_str().as_encoded_bytes();
+    // The zero byte keeps ("ab", "c") and ("a", "bc") apart.
+    let bytes = project_type
+        .bytes()
+        .chain([0])
+        .chain(workspace.iter().copied());
+    let hash = bytes.fold(OFFSET_BASIS, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(PRIME)
+    });
+    hash & 0xffff_ffff_ffff
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{io::Read, process::Child};
+
+    #[test]
+    fn socket_path_is_one_per_project_type_and_workspace() {
+        let here = Path::new("/checkouts/one/test-project");
+        let there = Path::new("/checkouts/two/test-project");
+
+        assert_eq!(
+            socket_path("test-project", here),
+            socket_path("test-project", here)
+        );
+        assert_ne!(
+            socket_path("test-project", here),
+            socket_path("test-project", there),
+            "two checkouts must not share a daemon"
+        );
+        assert_ne!(
+            socket_path("test-project", here),
+            socket_path("test-project-diagnostics", here),
+            "two project types must not share a daemon"
+        );
+    }
+
+    #[test]
+    fn socket_path_length_does_not_depend_on_the_project_type() {
+        let workspace = Path::new("/checkouts/one/test-project");
+        let short = socket_path("a", workspace);
+        let long = socket_path(
+            "a-project-type-far-longer-than-any-socket-path-could-hold-next-to-a-long-tmpdir",
+            &workspace.join("nested/deeper/and/deeper/still"),
+        );
+
+        assert_eq!(
+            short.as_os_str().len(),
+            long.as_os_str().len(),
+            "{} vs {}",
+            short.display(),
+            long.display()
+        );
+    }
 
     /// Spawn a shell standing in for the MCP server on the shared pipe: `script` reads request
     /// lines on stdin and writes response lines on stdout.
