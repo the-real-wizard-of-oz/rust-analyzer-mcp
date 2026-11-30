@@ -45,37 +45,43 @@ impl IpcClient {
         })
     }
 
+    /// Connect to the daemon at `sock_path` and make sure it answers.
+    ///
+    /// A daemon that has decided to stop keeps its socket for a moment, and a connection made
+    /// then lands in its backlog and is dropped unanswered. One round trip tells such a
+    /// connection from a live one before a test is handed it.
+    async fn connect_verified(sock_path: &Path, workspace_path: &Path) -> Result<Self> {
+        let mut client = Self::connect(sock_path, workspace_path.to_path_buf())?;
+        client.send_request("ping", None).await?;
+        Ok(client)
+    }
+
     /// Connect to or start an IPC MCP server.
     ///
     /// There is one daemon per project type, shared by every client that asks for that type,
     /// and it serves its clients side by side. Several types map to the same workspace so that
     /// tests which change daemon-wide state can have a daemon apart from the others.
     pub async fn get_or_create(project_type: &str) -> Result<Self> {
-        // Map project types to workspace paths
-        let workspace_path = match project_type {
-            "test-project"
-            | "test-project-singleton"
-            | "test-project-concurrent"
-            | "test-project-registry"
-            | "test-project-set-root" => {
-                let manifest_dir =
-                    std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
-                Path::new(&manifest_dir).join("test-project")
-            }
-            "test-project-diagnostics" => {
-                let manifest_dir =
-                    std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
-                Path::new(&manifest_dir).join("test-project-diagnostics")
-            }
-            _ => return Err(anyhow::anyhow!("Unknown project type: {}", project_type)),
-        };
-
+        let workspace_path = workspace_of(project_type)?;
         let sock_path = socket_path(project_type, &workspace_path);
 
         // Try to connect to existing server
-        if let Ok(client) = Self::connect(&sock_path, workspace_path.clone()) {
-            eprintln!("Connected to existing MCP server for {}", project_type);
-            return Ok(client);
+        match Self::connect_verified(&sock_path, &workspace_path).await {
+            Ok(client) => {
+                eprintln!("Connected to existing MCP server for {}", project_type);
+                return Ok(client);
+            }
+            // Reached, but not answering: a daemon on its way out. A daemon started now would
+            // find the socket still taken and stand down, so wait for the socket to go first.
+            Err(_) if UnixStream::connect(&sock_path).is_ok() => {
+                for _ in 0..50 {
+                    if !sock_path.exists() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+            Err(_) => {}
         }
 
         // Server not running, start it
@@ -152,14 +158,15 @@ impl IpcClient {
         // Wait for server to start
         let mut attempts = 0;
         loop {
-            if let Ok(client) = Self::connect(&sock_path, workspace_path.clone()) {
+            if let Ok(client) = Self::connect_verified(&sock_path, &workspace_path).await {
                 eprintln!("Connected to new MCP server for {}", project_type);
                 return Ok(client);
             }
 
             attempts += 1;
-            // The server only binds its socket once rust-analyzer is fully initialized, which
-            // can take well over 5 seconds on a cold start, so be patient.
+            // The daemon binds its socket first and only then starts rust-analyzer, so an early
+            // connection queues until rust-analyzer is ready, which can take well over 5
+            // seconds on a cold start. Be patient.
             if attempts > 600 {
                 return Err(anyhow::anyhow!(
                     "Failed to connect to MCP server after starting; see {}",
@@ -254,6 +261,53 @@ impl IpcClient {
     }
 }
 
+/// The workspace the daemon for `project_type` serves.
+fn workspace_of(project_type: &str) -> Result<PathBuf> {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
+    let checkout = Path::new(&manifest_dir);
+    match project_type {
+        "test-project"
+        | "test-project-singleton"
+        | "test-project-concurrent"
+        | "test-project-registry"
+        | "test-project-set-root" => Ok(checkout.join("test-project")),
+        "test-project-diagnostics" => Ok(checkout.join("test-project-diagnostics")),
+        _ => Err(anyhow::anyhow!("Unknown project type: {}", project_type)),
+    }
+}
+
+/// A test's turn on a daemon whose state it changes for everyone: its list of workspaces, the
+/// root of its default one. Held for the whole test and given up when dropped.
+///
+/// A lock on a file next to the daemon's socket, not a mutex in the test process: the daemon is
+/// shared by every test process of the checkout, and two runs side by side would otherwise each
+/// see the other's changes.
+pub struct DaemonTurn(std::fs::File);
+
+impl DaemonTurn {
+    /// Wait for the turn on the daemon for `project_type`.
+    pub fn take(project_type: &str) -> Result<Self> {
+        let sock_path = socket_path(project_type, &workspace_of(project_type)?);
+        Self::take_at(&sock_path.with_extension("lock"))
+    }
+
+    fn take_at(lock_path: &Path) -> Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock_path)?;
+        file.lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for DaemonTurn {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl Drop for IpcClient {
     fn drop(&mut self) {
         // Just disconnect, server will auto-shutdown after 15 seconds
@@ -345,6 +399,53 @@ mod tests {
         let server = fake_daemon(listener, responses);
         let client = IpcClient::connect(&sock_path, dir.to_path_buf()).unwrap();
         (client, server)
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_answers_is_reached_and_one_on_its_way_out_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // A daemon that has decided to stop still has its socket for a moment: the connection
+        // lands in its backlog and is dropped unanswered.
+        let leaving = dir.path().join("leaving.sock");
+        let listener = UnixListener::bind(&leaving).unwrap();
+        let daemon = thread::spawn(move || drop(listener.accept().unwrap()));
+        let refused = IpcClient::connect_verified(&leaving, dir.path()).await;
+        assert!(refused.is_err(), "a dead connection was handed out");
+        daemon.join().unwrap();
+
+        let serving = dir.path().join("serving.sock");
+        let listener = UnixListener::bind(&serving).unwrap();
+        let daemon = fake_daemon(listener, vec![json!({ "jsonrpc": "2.0", "result": {} })]);
+        let client = IpcClient::connect_verified(&serving, dir.path()).await;
+        assert!(client.is_ok(), "{:?}", client.err());
+        drop(client);
+        let served = daemon.join().unwrap();
+        assert_eq!(served[0]["method"], "ping");
+    }
+
+    #[test]
+    fn a_turn_on_a_daemon_is_one_holder_at_a_time_even_from_separate_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("daemon.lock");
+
+        let held = DaemonTurn::take_at(&lock).unwrap();
+        // What a second test process does: its own open of the same file.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = lock.clone();
+        let waiter = thread::spawn(move || {
+            let _turn = DaemonTurn::take_at(&second).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "two holders at once"
+        );
+
+        drop(held);
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the turn passes on once it is given up");
+        waiter.join().unwrap();
     }
 
     #[tokio::test]

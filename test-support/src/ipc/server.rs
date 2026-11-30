@@ -46,29 +46,7 @@ pub fn start_server(workspace_path: &Path, project_type: &str) -> Result<()> {
     );
 
     // Start rust-analyzer process
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
-    let project_root = Path::new(&manifest_dir);
-
-    let release_binary = project_root.join("target/release/rust-analyzer-mcp");
-    let debug_binary = project_root.join("target/debug/rust-analyzer-mcp");
-
-    // Match the daemon's own build profile so we don't accidentally spawn a
-    // stale release binary when the developer is iterating in debug mode (or
-    // vice versa). Fall back to whatever exists if the preferred profile
-    // hasn't been built yet.
-    let (preferred, fallback) = if cfg!(debug_assertions) {
-        (debug_binary.clone(), release_binary.clone())
-    } else {
-        (release_binary.clone(), debug_binary.clone())
-    };
-
-    let binary = if preferred.exists() {
-        preferred
-    } else if fallback.exists() {
-        fallback
-    } else {
-        return Err(anyhow::anyhow!("rust-analyzer-mcp binary not found"));
-    };
+    let binary = server_binary()?;
 
     // Isolate cargo state per project type: several daemons (and other tests) share the same
     // workspace, and serializing on one target-directory lock starves them into LSP timeouts on
@@ -402,6 +380,51 @@ fn wait_for_ready(
     Ok(())
 }
 
+/// The MCP server binary a daemon of this build runs.
+///
+/// The one of the daemon's own build profile, so that a developer iterating in debug mode does
+/// not get a stale release binary (or the other way round); whichever exists if that profile
+/// has not been built yet.
+pub fn server_binary() -> Result<PathBuf> {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
+    let project_root = Path::new(&manifest_dir);
+
+    let release_binary = project_root.join("target/release/rust-analyzer-mcp");
+    let debug_binary = project_root.join("target/debug/rust-analyzer-mcp");
+    let (preferred, fallback) = if cfg!(debug_assertions) {
+        (debug_binary, release_binary)
+    } else {
+        (release_binary, debug_binary)
+    };
+
+    if preferred.exists() {
+        Ok(preferred)
+    } else if fallback.exists() {
+        Ok(fallback)
+    } else {
+        Err(anyhow::anyhow!("rust-analyzer-mcp binary not found"))
+    }
+}
+
+/// What tells one build of the server binary at `binary` from another: where it is, when it was
+/// written and how large it is. Empty for a binary that is not there.
+fn binary_stamp(binary: &Path) -> Vec<u8> {
+    let Ok(meta) = fs::metadata(binary) else {
+        return Vec::new();
+    };
+    let written = meta
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos());
+
+    let mut stamp = binary.as_os_str().as_encoded_bytes().to_vec();
+    stamp.push(0);
+    stamp.extend_from_slice(&written.to_le_bytes());
+    stamp.extend_from_slice(&meta.len().to_le_bytes());
+    stamp
+}
+
 /// Where the daemon for `project_type` on `workspace_path` listens.
 ///
 /// A unix socket's path has to fit in `sun_path`: 108 bytes on Linux and 104 on macOS, both
@@ -413,28 +436,36 @@ fn wait_for_ready(
 /// The workspace is part of the key because the directory is shared by everything on the
 /// machine: two checkouts running their tests at the same time must each get a daemon that
 /// runs their own server on their own workspace, not whichever started first.
+///
+/// The server binary is part of it because a daemon outlives the test run that started it by
+/// its idle time: after a quick rebuild the next run would otherwise reach a daemon still
+/// running the previous build, and pass or fail on code that is no longer the code under test.
+/// A debug and a release run of one checkout are kept apart the same way.
 pub fn socket_path(project_type: &str, workspace_path: &Path) -> PathBuf {
     let socket_dir = std::env::temp_dir().join("ra-mcp-socks");
     let _ = fs::create_dir_all(&socket_dir);
+    let stamp = server_binary().map_or_else(|_| Vec::new(), |binary| binary_stamp(&binary));
     socket_dir.join(format!(
         "{:012x}.sock",
-        socket_key(project_type, workspace_path)
+        socket_key(project_type, workspace_path, &stamp)
     ))
 }
 
-/// 48 bits of FNV-1a over the project type and the workspace path. Written out rather than
-/// taken from `std::hash`, whose output is not promised to agree between the test binary and
-/// the daemon, and both have to arrive at the same path.
-fn socket_key(project_type: &str, workspace_path: &Path) -> u64 {
+/// 48 bits of FNV-1a over the project type, the workspace path and the server binary's stamp.
+/// Written out rather than taken from `std::hash`, whose output is not promised to agree
+/// between the test binary and the daemon, and both have to arrive at the same path.
+fn socket_key(project_type: &str, workspace_path: &Path, binary_stamp: &[u8]) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
 
     let workspace = workspace_path.as_os_str().as_encoded_bytes();
-    // The zero byte keeps ("ab", "c") and ("a", "bc") apart.
+    // The zero bytes keep ("ab", "c") and ("a", "bc") apart.
     let bytes = project_type
         .bytes()
         .chain([0])
-        .chain(workspace.iter().copied());
+        .chain(workspace.iter().copied())
+        .chain([0])
+        .chain(binary_stamp.iter().copied());
     let hash = bytes.fold(OFFSET_BASIS, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(PRIME)
     });
@@ -465,6 +496,32 @@ mod tests {
             socket_path("test-project-diagnostics", here),
             "two project types must not share a daemon"
         );
+    }
+
+    #[test]
+    fn the_socket_changes_with_the_server_binary_it_would_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Path::new("/somewhere/checkout/test-project");
+        let debug = dir.path().join("debug-server");
+        let release = dir.path().join("release-server");
+        fs::write(&debug, "one build").unwrap();
+        fs::write(&release, "one build").unwrap();
+
+        let key = |binary: &Path| socket_key("test-project", workspace, &binary_stamp(binary));
+        let first_build = key(&debug);
+        assert_eq!(first_build, key(&debug));
+        // Two profiles of one checkout are two binaries.
+        assert_ne!(first_build, key(&release));
+
+        // A rebuild: same path, same size, built later.
+        let later = std::time::SystemTime::now() + Duration::from_secs(5);
+        fs::File::options()
+            .write(true)
+            .open(&debug)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_ne!(first_build, key(&debug));
     }
 
     #[test]

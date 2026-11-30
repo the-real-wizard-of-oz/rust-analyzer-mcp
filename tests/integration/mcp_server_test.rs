@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 // Import test support library
-use test_support::{is_ci, timeouts, IpcClient};
+use test_support::{ipc::DaemonTurn, is_ci, timeouts, IpcClient};
 
 /// The daemon for the tests that add and remove workspaces.
 ///
@@ -12,9 +12,9 @@ use test_support::{is_ci, timeouts, IpcClient};
 /// the whole list must not share its daemon with tests that only read: it gets this one.
 const REGISTRY_PROJECT: &str = "test-project-registry";
 
-/// Taken by each test on [`REGISTRY_PROJECT`] for its whole run. They change the same list and
-/// one of them counts its entries, so they take turns rather than run side by side.
-static REGISTRY_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The daemon for the one test that replaces the root of the default workspace, which restarts
+/// rust-analyzer under every other client of the daemon it does that on.
+const SET_ROOT_PROJECT: &str = "test-project-set-root";
 
 #[tokio::test]
 async fn test_server_initialization() -> Result<()> {
@@ -113,7 +113,9 @@ async fn test_all_lsp_tools() -> Result<()> {
 async fn test_workspace_change() -> Result<()> {
     // Replacing the default workspace restarts rust-analyzer somewhere else for every client
     // of the daemon, so this test has a daemon to itself.
-    let mut client = IpcClient::get_or_create("test-project-set-root").await?;
+    // A second run of this test in another process would move the root under this one.
+    let _turn = DaemonTurn::take(SET_ROOT_PROJECT)?;
+    let mut client = IpcClient::get_or_create(SET_ROOT_PROJECT).await?;
     let original_workspace = client.workspace_path().to_path_buf();
 
     // Create a second isolated project to switch to
@@ -1154,7 +1156,9 @@ async fn test_phase3_resources() -> Result<()> {
 /// default workspace must remain untouched.
 #[tokio::test]
 async fn test_phase3_multi_workspace() -> Result<()> {
-    let _turn = REGISTRY_TURN.lock().await;
+    // These tests change the same list and one of them counts its entries, so they take
+    // turns, across every test process of the checkout.
+    let _turn = DaemonTurn::take(REGISTRY_PROJECT)?;
     let mut client = IpcClient::get_or_create(REGISTRY_PROJECT).await?;
 
     // Snapshot defaults so we can sanity-check non-interference at the end.
@@ -1261,7 +1265,9 @@ async fn test_phase3_multi_workspace() -> Result<()> {
 /// right workspace, default keeps unprefixed aliases for backward compat.
 #[tokio::test]
 async fn test_phase3_multi_workspace_resources() -> Result<()> {
-    let _turn = REGISTRY_TURN.lock().await;
+    // These tests change the same list and one of them counts its entries, so they take
+    // turns, across every test process of the checkout.
+    let _turn = DaemonTurn::take(REGISTRY_PROJECT)?;
     let mut client = IpcClient::get_or_create(REGISTRY_PROJECT).await?;
 
     // Add a second isolated workspace so we can verify per-id routing.
@@ -1345,7 +1351,9 @@ async fn test_phase3_multi_workspace_resources() -> Result<()> {
 /// to its new location.
 #[tokio::test]
 async fn test_move_file_renames_module() -> Result<()> {
-    let _turn = REGISTRY_TURN.lock().await;
+    // These tests change the same list and one of them counts its entries, so they take
+    // turns, across every test process of the checkout.
+    let _turn = DaemonTurn::take(REGISTRY_PROJECT)?;
     let mut client = IpcClient::get_or_create(REGISTRY_PROJECT).await?;
 
     let project = test_support::IsolatedProject::new()?;
@@ -1427,7 +1435,9 @@ async fn test_move_file_renames_module() -> Result<()> {
 
 #[tokio::test]
 async fn test_move_file_rejects_existing_destination() -> Result<()> {
-    let _turn = REGISTRY_TURN.lock().await;
+    // These tests change the same list and one of them counts its entries, so they take
+    // turns, across every test process of the checkout.
+    let _turn = DaemonTurn::take(REGISTRY_PROJECT)?;
     let mut client = IpcClient::get_or_create(REGISTRY_PROJECT).await?;
 
     let project = test_support::IsolatedProject::new()?;
