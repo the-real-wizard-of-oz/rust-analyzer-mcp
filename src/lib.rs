@@ -5,6 +5,7 @@ pub mod lsp;
 pub mod mcp;
 pub mod position;
 pub mod protocol;
+pub mod settings;
 pub mod uri;
 pub mod util;
 

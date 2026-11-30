@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::RwLock;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::{
     config::{MAX_RESTART_COUNT, RESTART_WINDOW_SECS},
@@ -32,6 +32,9 @@ const METADATA_TTL: Duration = Duration::from_secs(30);
 pub(super) struct WorkspaceEntry {
     id: String,
     root: parking_lot::RwLock<PathBuf>,
+    /// What every rust-analyzer of this workspace is started with, the first one and each one
+    /// after a restart or a change of root.
+    settings: Arc<Value>,
     client: RwLock<Option<Arc<RustAnalyzerClient>>>,
     /// Timestamps of recent automatic restarts, oldest first. Used to back off
     /// when rust-analyzer keeps crashing (see `MAX_RESTART_COUNT`).
@@ -47,10 +50,11 @@ struct CachedMetadata {
 }
 
 impl WorkspaceEntry {
-    fn new(id: String, root: PathBuf) -> Self {
+    fn new(id: String, root: PathBuf, settings: Arc<Value>) -> Self {
         Self {
             id,
             root: parking_lot::RwLock::new(canonicalize_path(root)),
+            settings,
             client: RwLock::new(None),
             restart_history: parking_lot::Mutex::new(VecDeque::new()),
             metadata_cache: parking_lot::Mutex::new(None),
@@ -104,7 +108,13 @@ impl WorkspaceEntry {
         }
 
         let workspace_root = self.root.read().clone();
-        let client = Arc::new(RustAnalyzerClient::new(workspace_root));
+        // rust-analyzer says nothing about settings it does not recognise, so a mistyped one
+        // is only ever found by reading what was sent.
+        info!("rust-analyzer settings: {}", self.settings);
+        let client = Arc::new(RustAnalyzerClient::new(
+            workspace_root,
+            Arc::clone(&self.settings),
+        ));
         client.start().await?;
         *guard = Some(Arc::clone(&client));
         Ok(client)
@@ -285,14 +295,18 @@ pub(super) struct WorkspaceRegistry {
     by_id: HashMap<String, Arc<WorkspaceEntry>>,
     order: Vec<String>,
     next_id: u64,
+    /// The rust-analyzer settings of this server process. They are not per workspace: every
+    /// entry, whenever it is added, runs with the same ones.
+    settings: Arc<Value>,
 }
 
 impl WorkspaceRegistry {
-    pub fn with_initial_root(root: PathBuf) -> Self {
+    pub fn with_initial_root(root: PathBuf, settings: Arc<Value>) -> Self {
         let mut reg = Self {
             by_id: HashMap::new(),
             order: Vec::new(),
             next_id: 1,
+            settings,
         };
         reg.add(root);
         reg
@@ -301,7 +315,11 @@ impl WorkspaceRegistry {
     pub fn add(&mut self, root: PathBuf) -> Arc<WorkspaceEntry> {
         let id = format!("ws-{}", self.next_id);
         self.next_id += 1;
-        let entry = Arc::new(WorkspaceEntry::new(id.clone(), root));
+        let entry = Arc::new(WorkspaceEntry::new(
+            id.clone(),
+            root,
+            Arc::clone(&self.settings),
+        ));
         self.by_id.insert(id.clone(), Arc::clone(&entry));
         self.order.push(id);
         entry
@@ -349,7 +367,11 @@ mod tests {
         write_cargo_toml(dir.path(), name);
         fs::create_dir_all(dir.path().join("src")).unwrap();
         fs::write(dir.path().join("src/lib.rs"), "// empty\n").unwrap();
-        WorkspaceEntry::new("ws-test".to_string(), dir.path().to_path_buf())
+        WorkspaceEntry::new(
+            "ws-test".to_string(),
+            dir.path().to_path_buf(),
+            Arc::new(serde_json::json!({})),
+        )
     }
 
     #[test]
@@ -358,7 +380,7 @@ mod tests {
         let odd = dir.path().join("wörk space");
         fs::create_dir_all(odd.join("src")).unwrap();
         fs::write(odd.join("src/lib.rs"), "// empty\n").unwrap();
-        let entry = WorkspaceEntry::new("ws-test".to_string(), odd.clone());
+        let entry = WorkspaceEntry::new("ws-test".to_string(), odd.clone(), Arc::new(Value::Null));
 
         let absolute = entry.root_clone().join("src/lib.rs");
         let as_uri = uri::path_to_uri(&absolute).unwrap();
@@ -446,5 +468,19 @@ mod tests {
 
         let second = entry.cargo_metadata().expect("beta metadata");
         assert_eq!(second["packages"][0]["name"], "beta");
+    }
+
+    #[test]
+    fn every_workspace_runs_with_the_settings_of_the_server() {
+        // The first root, one added later and one whose root was replaced: the settings belong
+        // to the server process, not to the workspace that happened to be there at start.
+        let settings = Arc::new(serde_json::json!({ "check": { "workspace": false } }));
+        let mut registry =
+            WorkspaceRegistry::with_initial_root(PathBuf::from("/first"), Arc::clone(&settings));
+        registry.add(PathBuf::from("/second"));
+
+        for entry in registry.list() {
+            assert_eq!(*entry.settings, *settings, "{}", entry.id());
+        }
     }
 }

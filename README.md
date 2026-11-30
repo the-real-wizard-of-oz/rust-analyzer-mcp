@@ -90,6 +90,48 @@ Add an MCP server configuration to one of these locations:
 source, use the full path to the binary. You can also configure servers using Claude Code's CLI
 wizard too.
 
+### Command Line and rust-analyzer Settings
+
+```
+rust-analyzer-mcp [OPTIONS] [--] [WORKSPACE]
+```
+
+`WORKSPACE` is the workspace root and defaults to the current directory. An option the server
+does not know, or a second workspace, is an error (exit status 2); nothing is taken for a path
+by accident. Write `--` before a path that starts with a dash.
+
+| Option | Meaning |
+|---|---|
+| `--features <LIST>` | Cargo features to analyse and check with, comma- or space-separated; may be repeated. Code behind a feature that is not enabled is not part of the crate for rust-analyzer; a hover there answers nothing. |
+| `--all-features` | Every cargo feature. Cannot be combined with the two other feature options. |
+| `--no-default-features` | Leave the manifest's default features out. |
+| `--config <KEY=VALUE>` | Set any rust-analyzer setting by its dotted name, as in rust-analyzer's own documentation without the `rust-analyzer.` prefix. `VALUE` is read as JSON, or taken for a string if it is not JSON. May be repeated; a later one wins over an earlier one, and over the feature options. |
+| `-V`, `--version` | Print the version and exit. |
+| `-h`, `--help` | Print help and exit. |
+
+The settings are sent to rust-analyzer when it starts and again whenever it asks for its
+configuration. They belong to the server process, not to one workspace: every workspace it
+analyses runs with them, including those added with `rust_analyzer_add_workspace` and those
+restored from the persisted list. rust-analyzer says nothing about a setting it does not
+recognise; with `RUST_LOG=rust_analyzer_mcp=info` the server logs the settings it sends.
+
+Without options the server asks for build scripts, proc macros, experimental diagnostics and
+`cargo check` on save over all targets.
+
+Example: a large workspace where a check on save should cover only the crate of the saved file,
+and test code behind an `integration` feature should be analysed:
+
+```json
+{
+  "mcpServers": {
+    "rust-analyzer": {
+      "command": "rust-analyzer-mcp",
+      "args": ["--config", "check.workspace=false", "--features", "integration"]
+    }
+  }
+}
+```
+
 ### Workspace Persistence
 
 When `rust_analyzer_add_workspace` registers a new workspace, the root path is mirrored to

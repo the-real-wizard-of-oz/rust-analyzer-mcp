@@ -101,10 +101,17 @@ impl PendingTracker {
 
 pub type PendingRequests = Arc<PendingTracker>;
 
+/// What it takes to answer the requests rust-analyzer makes of us: where the answer is written,
+/// and the settings its configuration requests are answered with.
+pub struct ServerRequestAnswers {
+    pub stdin: SharedStdin,
+    pub settings: Arc<Value>,
+}
+
 pub fn start_handlers(
     stdout: tokio::process::ChildStdout,
     stderr: tokio::process::ChildStderr,
-    stdin: SharedStdin,
+    answers: ServerRequestAnswers,
     pending_requests: PendingRequests,
     diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
     diagnostics_changed: Arc<Notify>,
@@ -116,7 +123,7 @@ pub fn start_handlers(
     // Start response handler task.
     tokio::spawn(handle_stdout(
         stdout,
-        stdin,
+        answers,
         pending_requests,
         diagnostics,
         diagnostics_changed,
@@ -151,7 +158,7 @@ async fn handle_stderr(stderr: tokio::process::ChildStderr) {
 
 async fn handle_stdout(
     stdout: tokio::process::ChildStdout,
-    stdin: SharedStdin,
+    answers: ServerRequestAnswers,
     pending: PendingRequests,
     diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
     diagnostics_changed: Arc<Notify>,
@@ -198,7 +205,7 @@ async fn handle_stdout(
 
         handle_lsp_message(
             &json_buffer,
-            &stdin,
+            &answers,
             &pending,
             &diagnostics,
             &diagnostics_changed,
@@ -216,7 +223,7 @@ fn parse_content_length(header: &str) -> Option<usize> {
 
 async fn handle_lsp_message(
     json_buffer: &[u8],
-    stdin: &SharedStdin,
+    answers: &ServerRequestAnswers,
     pending: &PendingRequests,
     diagnostics: &Arc<Mutex<HashMap<String, Vec<Value>>>>,
     diagnostics_changed: &Arc<Notify>,
@@ -241,7 +248,7 @@ async fn handle_lsp_message(
 
     // Server-initiated request (method + id). We must respond.
     if has_method && has_id {
-        handle_server_request(json_value, stdin).await;
+        handle_server_request(json_value, answers).await;
         return;
     }
 
@@ -443,25 +450,48 @@ fn drain_pending_with_process_died(pending: &PendingRequests) {
     }
 }
 
-async fn handle_server_request(json_value: Value, stdin: &SharedStdin) {
+/// The answer to a request rust-analyzer made of us.
+///
+/// `workspace/configuration` is asked after every `workspace/didChangeConfiguration`, and what
+/// comes back replaces the configuration rust-analyzer started with. It is therefore answered
+/// with all of `settings`, once per item asked about; anything less would undo the settings the
+/// server was started with.
+///
+/// Everything else is acknowledged with `null`. `window/workDoneProgress/create` is the common
+/// case — rust-analyzer may also send `client/registerCapability` etc. We don't actually
+/// register anything, but a successful empty reply keeps the server happy.
+fn server_request_response(request: &Value, settings: &Value) -> Value {
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let result = match request.get("method").and_then(Value::as_str) {
+        Some("workspace/configuration") => {
+            let items = request
+                .pointer("/params/items")
+                .and_then(Value::as_array)
+                .map_or(1, Vec::len);
+            Value::Array(vec![settings.clone(); items])
+        }
+        _ => Value::Null,
+    };
+
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+async fn handle_server_request(json_value: Value, answers: &ServerRequestAnswers) {
     let method = json_value
         .get("method")
         .and_then(|m| m.as_str())
         .unwrap_or("")
         .to_string();
+
     let id = json_value.get("id").cloned().unwrap_or(Value::Null);
 
     debug!("Server request: {} (id={})", method, id);
 
-    // Reply with `null` to acknowledge. `window/workDoneProgress/create` is the
-    // common case — rust-analyzer may also send `client/registerCapability` etc.
-    // We don't actually register anything, but a successful empty reply keeps
-    // the server happy.
-    let response = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": null,
-    });
+    let response = server_request_response(&json_value, &answers.settings);
 
     let content = match serde_json::to_string(&response) {
         Ok(s) => s,
@@ -472,7 +502,7 @@ async fn handle_server_request(json_value: Value, stdin: &SharedStdin) {
     };
     let message = format!("Content-Length: {}\r\n\r\n{}", content.len(), content);
 
-    let mut guard = stdin.lock().await;
+    let mut guard = answers.stdin.lock().await;
     let Some(writer) = guard.as_mut() else {
         warn!("Cannot reply to server request {}: no stdin", method);
         return;
@@ -489,6 +519,51 @@ async fn handle_server_request(json_value: Value, stdin: &SharedStdin) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_configuration_request_is_answered_with_the_settings_once_per_item() {
+        let settings = json!({ "check": { "workspace": false }, "cargo": { "features": "all" } });
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "workspace/configuration",
+            "params": { "items": [{ "section": "rust-analyzer" }, { "section": "rust-analyzer" }] }
+        });
+
+        let answer = server_request_response(&request, &settings);
+
+        assert_eq!(answer["id"], 7);
+        assert_eq!(answer["result"], json!([settings, settings]));
+        assert!(answer.get("error").is_none());
+    }
+
+    #[test]
+    fn a_configuration_request_without_items_still_gets_the_settings() {
+        let settings = json!({ "cachePriming": { "enable": false } });
+        let request = json!({ "jsonrpc": "2.0", "id": "a", "method": "workspace/configuration" });
+
+        let answer = server_request_response(&request, &settings);
+
+        assert_eq!(answer["id"], "a");
+        assert_eq!(answer["result"], json!([settings]));
+    }
+
+    #[test]
+    fn other_server_requests_are_acknowledged_with_null() {
+        let settings = json!({ "check": { "workspace": false } });
+        for method in [
+            "window/workDoneProgress/create",
+            "client/registerCapability",
+        ] {
+            let request = json!({ "jsonrpc": "2.0", "id": 3, "method": method, "params": {} });
+
+            let answer = server_request_response(&request, &settings);
+
+            assert_eq!(answer["id"], 3, "{method}");
+            assert_eq!(answer["result"], Value::Null, "{method}");
+            assert!(answer.get("error").is_none(), "{method}");
+        }
+    }
 
     fn status(quiescent: bool) -> Value {
         json!({

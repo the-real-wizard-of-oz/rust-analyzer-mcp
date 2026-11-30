@@ -40,7 +40,12 @@ async fn help_is_printed_without_serving() -> Result<()> {
             stdout.contains("Usage: rust-analyzer-mcp"),
             "{asked}: {stdout}"
         );
-        assert!(stdout.contains("--version"), "{asked}: {stdout}");
+        for option in ["--version", "--config", "--features", "--all-features"] {
+            assert!(
+                stdout.contains(option),
+                "{asked} does not mention {option}: {stdout}"
+            );
+        }
     }
 
     Ok(())
@@ -55,6 +60,27 @@ async fn an_unknown_option_is_refused_instead_of_taken_for_a_workspace() -> Resu
     assert!(stderr.contains("--no-such-option"), "{stderr}");
     // Stdout is the MCP channel: a host must not find anything there that is not a message.
     assert!(output.stdout.is_empty(), "{output:?}");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_setting_that_names_nothing_is_refused() -> Result<()> {
+    for (line, named) in [
+        (&["--config", "nonsense"][..], "--config"),
+        (&["--features"][..], "--features"),
+        (
+            &["--all-features", "--features", "serde"][..],
+            "--all-features",
+        ),
+    ] {
+        let output = run(line).await?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert_eq!(output.status.code(), Some(2), "{line:?}: {output:?}");
+        assert!(stderr.contains(named), "{line:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{line:?}: {output:?}");
+    }
 
     Ok(())
 }

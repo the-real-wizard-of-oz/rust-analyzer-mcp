@@ -9,6 +9,7 @@ mod integration {
     mod rename_file_operations;
     mod restart;
     mod resync;
+    mod settings;
     mod shared_test;
     mod unusual_paths;
 }

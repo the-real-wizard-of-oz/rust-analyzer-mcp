@@ -11,6 +11,7 @@ use tracing::{debug, error, info};
 use crate::{
     lsp::client::CURRENT_MCP_REQUEST_ID,
     protocol::mcp::{error_codes, MCPRequest, MCPResponse},
+    settings::Settings,
 };
 
 use super::{
@@ -48,7 +49,13 @@ impl RustAnalyzerMCPServer {
     }
 
     pub fn with_workspace(workspace_root: PathBuf) -> Self {
-        Self::build(workspace_root, persistence::default_state_dir())
+        Self::with_workspace_and_settings(workspace_root, &Settings::default())
+    }
+
+    /// A server whose rust-analyzers all run with `settings`: the one of `workspace_root` and
+    /// the one of every workspace registered later or restored from the persisted list.
+    pub fn with_workspace_and_settings(workspace_root: PathBuf, settings: &Settings) -> Self {
+        Self::build(workspace_root, persistence::default_state_dir(), settings)
     }
 
     /// Variant for tests: pin the persistence directory explicitly so tests
@@ -58,11 +65,16 @@ impl RustAnalyzerMCPServer {
         workspace_root: PathBuf,
         persistence_dir: Option<PathBuf>,
     ) -> Self {
-        Self::build(workspace_root, persistence_dir)
+        Self::build(workspace_root, persistence_dir, &Settings::default())
     }
 
-    fn build(workspace_root: PathBuf, persistence_dir: Option<PathBuf>) -> Self {
-        let mut registry = WorkspaceRegistry::with_initial_root(workspace_root);
+    fn build(
+        workspace_root: PathBuf,
+        persistence_dir: Option<PathBuf>,
+        settings: &Settings,
+    ) -> Self {
+        let mut registry =
+            WorkspaceRegistry::with_initial_root(workspace_root, Arc::new(settings.to_json()));
         if let Some(dir) = &persistence_dir {
             for root in persistence::load(dir) {
                 let already = registry.list().iter().any(|e| e.root_clone() == root);

@@ -54,6 +54,9 @@ pub struct RustAnalyzerClient {
     pub(super) process: Arc<Mutex<Option<Child>>>,
     pub(super) request_id: AtomicU64,
     pub(super) workspace_root: PathBuf,
+    /// The settings rust-analyzer is started with, and the answer to its configuration
+    /// requests afterwards.
+    pub(super) settings: Arc<Value>,
     pub(super) stdin: SharedStdin,
     pub(super) pending_requests: PendingRequests,
     pub(super) initialized: AtomicBool,
@@ -70,13 +73,14 @@ pub struct RustAnalyzerClient {
 }
 
 impl RustAnalyzerClient {
-    pub fn new(workspace_root: PathBuf) -> Self {
+    pub fn new(workspace_root: PathBuf, settings: Arc<Value>) -> Self {
         let workspace_root = canonicalize_path(workspace_root);
 
         Self {
             process: Arc::new(Mutex::new(None)),
             request_id: AtomicU64::new(1),
             workspace_root,
+            settings,
             stdin: Arc::new(Mutex::new(None)),
             pending_requests: Arc::new(PendingTracker::default()),
             initialized: AtomicBool::new(false),
@@ -156,7 +160,10 @@ impl RustAnalyzerClient {
         super::connection::start_handlers(
             stdout,
             stderr,
-            Arc::clone(&self.stdin),
+            super::connection::ServerRequestAnswers {
+                stdin: Arc::clone(&self.stdin),
+                settings: Arc::clone(&self.settings),
+            },
             Arc::clone(&self.pending_requests),
             Arc::clone(&self.diagnostics),
             Arc::clone(&self.diagnostics_changed),
@@ -177,18 +184,9 @@ impl RustAnalyzerClient {
         self.initialize().await?;
         self.initialized.store(true, Ordering::Release);
 
-        // Send workspace/didChangeConfiguration to ensure settings are applied.
-        let config_params = json!({
-            "settings": {
-                "rust-analyzer": {
-                    "checkOnSave": {
-                        "enable": true,
-                        "command": "check",
-                        "allTargets": true
-                    }
-                }
-            }
-        });
+        // Tell rust-analyzer its configuration changed. It ignores what comes with the
+        // notification and asks for the settings itself, which the reader task answers.
+        let config_params = json!({ "settings": { "rust-analyzer": &*self.settings } });
         let _ = self
             .send_notification("workspace/didChangeConfiguration", Some(config_params))
             .await;
@@ -363,27 +361,7 @@ impl RustAnalyzerClient {
         let init_params = json!({
             "processId": std::process::id(),
             "rootUri": uri::path_to_uri(&self.workspace_root)?,
-            "initializationOptions": {
-                "cargo": {
-                    "buildScripts": {
-                        "enable": true
-                    }
-                },
-                "checkOnSave": {
-                    "enable": true,
-                    "command": "check",
-                    "allTargets": true
-                },
-                "diagnostics": {
-                    "enable": true,
-                    "experimental": {
-                        "enable": true
-                    }
-                },
-                "procMacro": {
-                    "enable": true
-                }
-            },
+            "initializationOptions": &*self.settings,
             "capabilities": {
                 "textDocument": {
                     "hover": {
