@@ -35,8 +35,9 @@ pub const FLYCHECK_START_TIMEOUT_SECS: u64 = 2;
 pub const FLYCHECK_REQUEST_ATTEMPTS: usize = 5;
 
 /// How long after its last reason to start a cargo check an idle rust-analyzer
-/// is taken to have none left to start. rust-analyzer answers a save or a check
-/// request by ending the running check and beginning another a moment later;
+/// is taken to have none left to start. rust-analyzer answers a check request,
+/// and the end of a workspace load, by ending the running check and beginning
+/// another a moment later;
 /// seen from outside, that pause is indistinguishable from a finished check.
 /// Measured from the request, so it only covers a rust-analyzer that gets
 /// round to the request in that time; for one that does not, see

@@ -22,17 +22,6 @@ fn index_of(log: &[Value], pred: impl Fn(&Value) -> bool) -> Option<usize> {
     log.iter().position(pred)
 }
 
-fn saves_of(log: &[Value], file_name: &str) -> usize {
-    log.iter()
-        .filter(|e| {
-            e["received"] == "textDocument/didSave"
-                && e["params"]["textDocument"]["uri"]
-                    .as_str()
-                    .is_some_and(|u| u.ends_with(file_name))
-        })
-        .count()
-}
-
 #[test]
 fn tools_that_need_the_index_report_a_loading_workspace_instead_of_an_empty_answer() {
     let (dir, _lib) = scratch_crate();
@@ -121,45 +110,6 @@ fn the_wait_ends_with_the_load_and_the_answer_is_passed_on() {
     let asked = index_of(&log, |e| e["received"] == "textDocument/hover")
         .expect("hover reached rust-analyzer");
     assert!(loaded < asked, "hover was sent during the load: {log:?}");
-}
-
-#[test]
-fn a_save_is_held_back_during_the_load_and_sent_once_afterwards() {
-    let (dir, _lib) = scratch_crate();
-    std::fs::write(dir.path().join("src/late.rs"), "pub fn late() {}\n").unwrap();
-    let mut server =
-        DirectServer::spawn_scripted(dir.path(), json!({ "quiescent_after_ms": 400 }), &[]);
-
-    // Opened during the load: no save may reach rust-analyzer before it is over.
-    server.tool_payload("rust_analyzer_hover", at_origin("src/lib.rs"));
-    let log = server.scripted_log();
-    let loaded = index_of(&log, |e| {
-        e["sent"] == "serverStatus" && e["quiescent"] == true
-    })
-    .expect("the scripted rust-analyzer reported quiescent");
-    let opened = index_of(&log, |e| e["received"] == "textDocument/didOpen")
-        .expect("the document was opened");
-    assert!(
-        opened < loaded,
-        "the document was to be opened during the load: {log:?}"
-    );
-    assert_eq!(
-        saves_of(&log[..loaded], "lib.rs"),
-        0,
-        "saved during the load: {log:?}"
-    );
-
-    // The owed save follows on the document's next use, and only once.
-    server.tool_payload("rust_analyzer_hover", at_origin("src/lib.rs"));
-    server.tool_payload("rust_analyzer_hover", at_origin("src/lib.rs"));
-    assert_eq!(saves_of(&server.scripted_log(), "lib.rs"), 1);
-
-    // A document opened in a loaded workspace is saved right away.
-    server.call_tool(
-        "rust_analyzer_symbols",
-        json!({ "file_path": "src/late.rs" }),
-    );
-    assert_eq!(saves_of(&server.scripted_log(), "late.rs"), 1);
 }
 
 #[test]

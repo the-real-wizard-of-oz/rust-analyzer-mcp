@@ -20,6 +20,7 @@ mod integration {
     mod resync;
     mod settings;
     mod shared_test;
+    mod slow_checks;
     mod unusual_paths;
     mod workspace_diagnostics_failures;
 }

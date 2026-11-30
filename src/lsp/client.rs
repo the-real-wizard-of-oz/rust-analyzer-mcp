@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::{hash_map::DefaultHasher, HashMap, HashSet},
+    collections::{hash_map::DefaultHasher, HashMap},
     hash::{Hash, Hasher},
     path::PathBuf,
     process::Stdio,
@@ -77,11 +77,6 @@ pub struct RustAnalyzerClient {
     pub(super) open_documents: Mutex<HashMap<String, OpenDocState>>,
     pub(super) diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
     pub(super) progress: ProgressMap,
-    /// Documents opened while rust-analyzer was still loading the workspace,
-    /// whose `didSave` is owed: rust-analyzer 1.97 and 1.98 exit on a save
-    /// that arrives during the load. Sent on the document's next use once the
-    /// load is over.
-    pub(super) held_back_saves: parking_lot::Mutex<HashSet<String>>,
     /// The cargo checks rust-analyzer reports, fed by the connection task.
     pub(super) flycheck: FlycheckProgress,
     /// Set when a check was asked for and rust-analyzer has never reported
@@ -94,6 +89,11 @@ pub struct RustAnalyzerClient {
     /// document found changed or gone on disk. A cargo check that was under
     /// way then has not seen the code as it is now.
     pub(super) code_changes: AtomicU64,
+    /// The same count for each document by itself, for a report on one file:
+    /// that another file changed meanwhile is another caller at work and no
+    /// reason to distrust it. An entry stays when its document is closed, so
+    /// that closing and opening again still shows as a change.
+    pub(super) document_changes: parking_lot::Mutex<HashMap<String, u64>>,
     /// Held by the one caller that is asking for a cargo check and waiting for
     /// it: a second request would end the first caller's check to start its
     /// own. Holds what the checks that ran to their end covered, so a caller
@@ -124,11 +124,11 @@ impl RustAnalyzerClient {
             open_documents: Mutex::new(HashMap::new()),
             diagnostics: Arc::new(Mutex::new(HashMap::new())),
             progress: Arc::new(parking_lot::Mutex::new(HashMap::new())),
-            held_back_saves: parking_lot::Mutex::new(HashSet::new()),
             flycheck: Arc::new(tokio::sync::watch::channel(Flycheck::default()).0),
             gave_up_on_checks: AtomicBool::new(false),
             checks_asked: AtomicU64::new(0),
             code_changes: AtomicU64::new(0),
+            document_changes: parking_lot::Mutex::new(HashMap::new()),
             check_turn: Mutex::new(FinishedChecks::default()),
             process_died: Arc::new(AtomicBool::new(false)),
             stderr_tail: StderrTail::default(),
@@ -729,7 +729,7 @@ impl RustAnalyzerClient {
         state.mtime = mtime;
         drop(open_docs);
 
-        self.code_changes.fetch_add(1, Ordering::AcqRel);
+        self.note_change_of(uri);
 
         // Old diagnostics are now stale for this content.
         self.diagnostics.lock().await.remove(uri);
@@ -789,44 +789,21 @@ impl RustAnalyzerClient {
             },
         );
 
-        // A save makes rust-analyzer run its cargo check for the document. Not
-        // during a workspace load, though: rust-analyzer 1.97 and 1.98 exit on a
-        // save for a freshly opened document then. The save is owed instead and
-        // follows on the document's next use; the check rust-analyzer runs on
-        // its own once loaded covers the document until then.
-        //
-        // Noted while the document's entry is still locked: a close that got
-        // in between would leave a save owed to a document that is not open.
-        let loaded = self.is_loaded();
-        if !loaded {
-            self.held_back_saves.lock().insert(uri.to_string());
-        }
-        drop(open_docs);
-
-        if loaded {
-            self.send_did_save(uri).await?;
-        }
-
+        // No save follows the open. A save has rust-analyzer end the cargo
+        // check it is running and start it over, so that calls opening one
+        // file after another kept every check from reaching its end; and a
+        // diagnostics call asks for the check it needs itself.
         Ok(())
     }
 
-    async fn send_did_save(&self, uri: &str) -> Result<()> {
-        // A save makes rust-analyzer restart its cargo check; whoever is
-        // waiting for a check has to know that one may be about to begin.
-        self.flycheck
-            .send_modify(|flycheck| flycheck.saved(uri, tokio::time::Instant::now()));
-        let params = json!({ "textDocument": { "uri": uri } });
-        self.send_notification("textDocument/didSave", Some(params))
-            .await
-    }
-
-    /// Send the `didSave` owed to a document that was opened during a
-    /// workspace load, if one is owed and the load is over. No-op otherwise.
-    pub async fn send_held_back_save(&self, uri: &str) -> Result<()> {
-        if !self.is_loaded() || !self.held_back_saves.lock().remove(uri) {
-            return Ok(());
-        }
-        self.send_did_save(uri).await
+    /// Records that `uri` was found changed or gone on disk.
+    pub(super) fn note_change_of(&self, uri: &str) {
+        self.code_changes.fetch_add(1, Ordering::AcqRel);
+        *self
+            .document_changes
+            .lock()
+            .entry(uri.to_string())
+            .or_default() += 1;
     }
 
     /// Re-sync every already-open document whose on-disk state moved since we
@@ -914,20 +891,11 @@ impl RustAnalyzerClient {
     /// URI was not open. Used after a file move so rust-analyzer drops its
     /// stale view of the old path.
     pub async fn close_document(&self, uri: &str) -> Result<()> {
-        // The owed save goes with the entry, under the same lock: taken off
-        // afterwards, it could be the one of a document opened again since.
-        let removed = {
-            let mut open_docs = self.open_documents.lock().await;
-            let removed = open_docs.remove(uri).is_some();
-            if removed {
-                self.held_back_saves.lock().remove(uri);
-            }
-            removed
-        };
+        let removed = self.open_documents.lock().await.remove(uri).is_some();
         if !removed {
             return Ok(());
         }
-        self.code_changes.fetch_add(1, Ordering::AcqRel);
+        self.note_change_of(uri);
         self.diagnostics.lock().await.remove(uri);
         let params = json!({
             "textDocument": { "uri": uri }
@@ -975,7 +943,6 @@ impl RustAnalyzerClient {
 
         // Clear open documents and diagnostics.
         self.open_documents.lock().await.clear();
-        self.held_back_saves.lock().clear();
         self.diagnostics.lock().await.clear();
         Ok(())
     }

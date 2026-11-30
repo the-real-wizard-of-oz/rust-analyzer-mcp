@@ -126,10 +126,11 @@ restored from the persisted list. rust-analyzer says nothing about a setting it 
 recognise; with `RUST_LOG=rust_analyzer_mcp=info` the server logs the settings it sends.
 
 Without options the server asks for build scripts, proc macros, experimental diagnostics and
-`cargo check` on save over all targets.
+`cargo check` over all targets. rust-analyzer runs that check once the workspace is loaded and
+whenever a diagnostics call asks for it; the server never tells it that a file was saved.
 
-Example: a large workspace where a check on save should cover only the crate of the saved file,
-and test code behind an `integration` feature should be analysed:
+Example: a large workspace where a check should cover only the package of the file a
+diagnostics call asks about, and test code behind an `integration` feature should be analysed:
 
 ```json
 {
@@ -183,7 +184,7 @@ in milliseconds.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `RUST_ANALYZER_MCP_REQUEST_TIMEOUT_SECS` | `120` | Longest one request to rust-analyzer may take, the times it is asked again after "content modified" included. A request that runs out of time is cancelled in rust-analyzer. Also the longest a diagnostics call waits for its cargo check, the wait for the checks of the callers before it included; with the wait for the workspace to load before that and rust-analyzer's own analysis asked for after it, one diagnostics call can take up to the load wait plus twice this. |
+| `RUST_ANALYZER_MCP_REQUEST_TIMEOUT_SECS` | `120` | Longest one request to rust-analyzer may take, the times it is asked again after "content modified" included. A request that runs out of time is cancelled in rust-analyzer. Also the longest a diagnostics call waits for its cargo check, the wait for the checks of the callers before it included; with the wait for the workspace to load before that and rust-analyzer's own analysis asked for after it, one diagnostics call can take up to the load wait plus twice this while rust-analyzer is running. A call that has to start or restart rust-analyzer first waits for that on top. |
 | `RUST_ANALYZER_MCP_WORKSPACE_LOAD_WAIT_SECS` | `120` | Longest a tool call waits for the workspace to load. `0` turns the wait off: tools answer from whatever is loaded. |
 
 Both are whole seconds and capped at one week. Shutting a rust-analyzer down on
@@ -256,8 +257,11 @@ path (one with a host other than `localhost`) is refused.
 
 Both answers carry `complete`. It is `false`, with a `note` saying why, when the report may be
 missing something: the workspace was still loading, the cargo check had not finished within the
-request timeout, rust-analyzer never started it, or a file was seen to change while the check
-ran. An empty list with `"complete": false` does not mean the code compiles; ask again.
+request timeout, rust-analyzer never started it, cargo checks are turned off, or the code was
+seen to change while the check ran. For `diagnostics` that is the file asked about changing or
+going away; other files changing, as they do while another caller is at work, are not held
+against it. For `workspace_diagnostics` it is any file. An empty list with `"complete": false`
+does not mean the code compiles; ask again.
 
 What the check costs is rust-analyzer's `check.*` settings' to decide, and on a large workspace
 worth deciding (see [Command Line and rust-analyzer Settings](#command-line-and-rust-analyzer-settings)):
@@ -270,12 +274,13 @@ worth deciding (see [Command Line and rust-analyzer Settings](#command-line-and-
   holds checked, whatever the file asked about, and that one check also serves the callers
   that were waiting for other files. `--config check.workspace=false` narrows a `diagnostics`
   call to the package of the file asked about. rust-analyzer then checks one package at a
-  time: a file of another package opened by another call takes the check's place, and the
-  call asks for its own again. It also has no check of the whole workspace to offer, so
-  `workspace_diagnostics` runs none: it reports what the checks of single packages said so
-  far, with `"complete": false`.
+  time and has no check of the whole workspace to offer, so `workspace_diagnostics` runs
+  none: it reports what the checks of single packages said so far, with `"complete": false`.
 - `--config checkOnSave=false` turns cargo checks off altogether. No check is asked for then;
-  the answers hold only what rust-analyzer works out itself, and a `note` says so.
+  the answers hold only what rust-analyzer works out itself, with `"complete": false` and a
+  `note` that says so.
+- Opening a file starts no check. Only a diagnostics call asks for one, besides the check
+  rust-analyzer runs by itself once the workspace is loaded.
 - Callers that arrive while a check is under way wait for it instead of restarting it; one
   more check follows only for those whose code it may not have seen. A caller's time runs
   from its arrival, not from its turn: behind a check that outlasts it, it answers
@@ -285,6 +290,9 @@ worth deciding (see [Command Line and rust-analyzer Settings](#command-line-and-
   rust-analyzer was last given a reason to start one. rust-analyzer ends a running check
   whenever it has a reason for a new one and begins that a moment later, and only the pause
   tells the two apart. Every diagnostics call therefore takes at least half a second.
+  `"complete": true` rests on rust-analyzer reacting within those windows (it took 63 to
+  65 ms between such an end and the following beginning on an idle machine); the assumptions
+  and what each costs when it fails are listed at the top of `src/lsp/checks.rs`.
 - **`hover`** — Hover documentation/type info. Markdown capped at ~5 KB by default,
   `verbose=true` removes the cap.
 - **`inlay_hints`** — Inferred-type and parameter-name hints for a range.
@@ -347,7 +355,9 @@ worth deciding (see [Command Line and rust-analyzer Settings](#command-line-and-
   Renaming a module also returns the rename of its file, after the text edits that go with it.
 - **`prepare_rename`** — Check whether a symbol is renameable; returns the renameable range,
   or `null` when there is no symbol at the position.
-- **`code_actions`** — Available quick fixes/refactorings for a range.
+- **`code_actions`** — Available quick fixes/refactorings for a range. rust-analyzer's own are
+  always on offer; the quick fixes that come with the compiler's diagnostics are on offer for
+  a file after a `diagnostics` call on it.
 - **`move_file`** — Move a file or directory inside the workspace; rust-analyzer computes the
   `WorkspaceEdit` (fixing up `mod`-decls and `use`-imports), the server applies it on disk and
   then physically renames the file. Both paths must lie inside the workspace once symlinks and

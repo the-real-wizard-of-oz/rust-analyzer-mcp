@@ -41,18 +41,6 @@ beyond that comes from the JSON in $FAKE_RA_SCENARIO:
                                       published for the document the request
                                       names; when it names none, for "uri", or
                                       without that for every document opened.
-                                      Further keys of "checks":
-                                        "saves_check_too": true
-                                            a save sets off a check of the saved
-                                            document, as a request for one does
-                                        "newest_wins": true
-                                            a check set off while another is in
-                                            flight ends that one at once, with
-                                            nothing published, and takes its
-                                            place: one package checked at a time
-                                        "publish_only_for": "suffix"
-                                            only a check of a document whose URI
-                                            ends like this publishes anything
 
   stop_reading_after  method          once a message of this method arrived,
                                       nothing more is read from stdin and
@@ -118,23 +106,6 @@ def check_progress(kind):
 
 check_lock = threading.Lock()
 opened = []
-# Counts the checks set off; with "newest_wins" only the latest goes on.
-newest = [0]
-
-
-def superseded(mine):
-    return scenario["checks"].get("newest_wins") and newest[0] != mine
-
-
-def pause(ms, mine):
-    """Sleeps `ms`, or less when the check was superseded. True if it was."""
-    until = time.time() + ms / 1000.0
-    while time.time() < until:
-        if superseded(mine):
-            return True
-        time.sleep(0.005)
-    return superseded(mine)
-
 
 def publish(uri, diagnostics):
     send({
@@ -144,13 +115,11 @@ def publish(uri, diagnostics):
     })
 
 
-def play_runs(uri, mine):
+def play_runs(uri):
     checks = scenario["checks"]
     targets = [uri] if uri else ([checks["uri"]] if checks.get("uri") else list(opened))
-    only_for = checks.get("publish_only_for")
     for run in checks.get("runs", []):
-        if pause(run.get("begin_after_ms", 0), mine):
-            return
+        time.sleep(run.get("begin_after_ms", 0) / 1000.0)
         check_progress("begin")
         if "die_after_ms" in run:
             time.sleep(run["die_after_ms"] / 1000.0)
@@ -159,24 +128,16 @@ def play_runs(uri, mine):
             os._exit(101)
         if run.get("end_after_ms") is None:
             return
-        if pause(run["end_after_ms"], mine):
-            check_progress("end")  # cancelled: over, with nothing to show
-            return
+        time.sleep(run["end_after_ms"] / 1000.0)
         if "publish" in run:
             for target in targets:
-                if only_for is None or target.endswith(only_for):
-                    publish(target, run["publish"])
+                publish(target, run["publish"])
         check_progress("end")
 
 
 def run_checks(uri):
-    newest[0] += 1
-    mine = newest[0]
-    if scenario["checks"].get("newest_wins"):
-        play_runs(uri, mine)
-    else:
-        with check_lock:
-            play_runs(uri, mine)
+    with check_lock:
+        play_runs(uri)
 
 
 def read_message():
@@ -227,10 +188,7 @@ while True:
                 threading.Timer(again / 1000.0, send_status, args=(False,)).start()
         elif method == "textDocument/didOpen":
             opened.append(document.get("uri"))
-        elif "checks" in scenario and (
-            method == "rust-analyzer/runFlycheck"
-            or (method == "textDocument/didSave" and scenario["checks"].get("saves_check_too"))
-        ):
+        elif "checks" in scenario and method == "rust-analyzer/runFlycheck":
             threading.Thread(target=run_checks, args=(document.get("uri"),), daemon=True).start()
         elif method == "exit":
             break

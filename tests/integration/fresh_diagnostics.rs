@@ -248,6 +248,10 @@ fn checks_turned_off_are_not_asked_for_and_the_answer_says_what_is_missing() {
     );
 
     assert_eq!(server.received_count("rust-analyzer/runFlycheck"), 0);
+    assert_eq!(
+        report["complete"], false,
+        "an answer without the compiler's diagnostics must not pass for a whole one: {report}"
+    );
     assert!(
         report["note"]
             .as_str()
@@ -339,52 +343,6 @@ fn a_check_cancelled_late_is_not_taken_for_the_one_that_follows_it() {
 
     assert_eq!(error_codes(&report), ["E0499"], "{report}");
     assert_eq!(report["complete"], true, "{report}");
-}
-
-/// With `check.workspace=false` rust-analyzer checks one package at a time,
-/// and a save of a document in another package takes the place of the check
-/// that was asked for.
-#[test]
-fn a_package_check_that_another_call_s_save_took_the_place_of_is_asked_for_again() {
-    let (dir, _lib) = scratch_crate();
-    std::fs::write(dir.path().join("src/other.rs"), "pub fn other() {}\n").unwrap();
-    let mut server = DirectServer::spawn_scripted_with_options(
-        dir.path(),
-        json!({
-            "quiescent_after_ms": 0,
-            "checks": {
-                "saves_check_too": true,
-                "newest_wins": true,
-                "publish_only_for": "/src/lib.rs",
-                "runs": [
-                    { "begin_after_ms": 50, "end_after_ms": 400, "publish": [published_error("E0499")] }
-                ]
-            }
-        }),
-        &["--config", "check.workspace=false"],
-        &[],
-    );
-
-    let diagnostics = server.start_tool(
-        "rust_analyzer_diagnostics",
-        json!({ "file_path": "src/lib.rs" }),
-    );
-    // While that check runs, another call opens a document of another
-    // package, and its save has rust-analyzer check that package instead.
-    std::thread::sleep(Duration::from_millis(200));
-    let other = server.start_tool(
-        "rust_analyzer_symbols",
-        json!({ "file_path": "src/other.rs" }),
-    );
-    let report = &server.finish_tools(&[diagnostics, other])[0];
-
-    assert_eq!(
-        error_codes(report),
-        ["E0499"],
-        "the check of the other package was taken for the one asked for: {report}"
-    );
-    assert_eq!(report["complete"], true, "{report}");
-    assert!(server.received_count("rust-analyzer/runFlycheck") >= 2);
 }
 
 #[test]
@@ -503,6 +461,10 @@ fn checks_turned_off_in_the_older_spelling_are_not_asked_for_either() {
     );
 
     assert_eq!(server.received_count("rust-analyzer/runFlycheck"), 0);
+    assert_eq!(
+        report["complete"], false,
+        "an answer without the compiler's diagnostics must not pass for a whole one: {report}"
+    );
     assert!(
         report["note"]
             .as_str()

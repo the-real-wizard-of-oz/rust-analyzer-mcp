@@ -6,6 +6,62 @@
 //! to answer with the code in front of us rather than with whatever was last
 //! reported about it; and when the wait runs out, the answer has to say so,
 //! because an empty list reads as "compiles".
+//!
+//! # What "the check has finished" rests on
+//!
+//! rust-analyzer says neither which request a check belongs to, nor whether a
+//! check that ended ran to its end or was cancelled to make way for another.
+//! Both are inferred here from the order and the timing of what it reports,
+//! and the inference holds only while rust-analyzer reacts within fixed
+//! windows. `complete: true` is as good as these assumptions and no better.
+//! Figures are from rust-analyzer 1.99 on an idle machine.
+//!
+//! Where one fails, the cost is one of two kinds. *Stale*: a report marked
+//! complete may lack what the compiler says about the code as it is now.
+//! *Late*: a report is marked incomplete, or takes longer, with nothing wrong
+//! in what it says.
+//!
+//! - A cancelled check is followed by the beginning of the check it made way
+//!   for within [`FLYCHECK_RESTART_WINDOW_MILLIS`] of its end as seen here.
+//!   Measured: 63 to 65 ms; rust-analyzer collects its reasons to check for
+//!   50 ms before it starts one, and a stalled main loop or a slow start of
+//!   cargo lengthens the pause. Stale: the cancelled check passes for one
+//!   that ran to its end.
+//! - rust-analyzer acts on a request for a check within
+//!   [`FLYCHECK_RESTART_GRACE_MILLIS`] of its being sent, or else within the
+//!   restart window after the end of what was running then. Otherwise the
+//!   quiet after an older check can be reached with ours not yet begun. That
+//!   alone is caught, since a check has to have begun after the request was
+//!   made; it turns stale only together with the next assumption.
+//! - The beginning of a check is reported here before a request made after it
+//!   is written. A check started before the caller's edit was on disk, whose
+//!   beginning arrives only after the caller's request, counts as begun for
+//!   that request. Stale, together with the one before.
+//! - After a workspace load that ended a running check, rust-analyzer begins a
+//!   check of its own within the grace of reporting itself loaded (measured:
+//!   65 ms). Stale: a check ended by a quick reload passes for a finished one.
+//! - Asked to check everything, rust-analyzer begins the check of every
+//!   workspace it holds within the restart window of the first of them
+//!   ending. Right after a load no workspace's check has been heard of, and
+//!   the first to begin counts for all. Stale for the workspaces whose check
+//!   had not begun.
+//! - With `check.workspace=false`, the check that begins after a request is
+//!   the one asked for. Nothing else this server sends starts a check; an
+//!   editor on the same rust-analyzer would, and there is none. Stale.
+//! - What a check publishes arrives before its end is reported (observed:
+//!   about 4 ms before) or within the restart window after it. Stale.
+//! - cargo notices the edit. It goes by the file's modification time, and an
+//!   edit within the timestamp's granularity of the previous check is not
+//!   seen. Stale.
+//! - Every check that begins is reported to end. Late: a check that never ends
+//!   keeps every later report incomplete until rust-analyzer is restarted.
+//! - A check begins within [`FLYCHECK_START_TIMEOUT_SECS`] of a request. Late:
+//!   it is asked for again, which ends a check that did begin after all, and
+//!   after [`FLYCHECK_REQUEST_ATTEMPTS`] requests the report says that none
+//!   started.
+//! - A workspace reported as loaded is still loaded when a request goes out;
+//!   the report of a new load may be on its way. Late: the check is ended by
+//!   that load, and the report says the workspace was loading.
 
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -33,7 +89,8 @@ pub enum Coverage {
     /// A cargo check that saw the code as it is now ran to its end.
     Checked,
     /// The settings turn cargo checks off, so there is only rust-analyzer's
-    /// own analysis, and waiting would not add to it.
+    /// own analysis. Asking again changes nothing, but the compiler's half of
+    /// the report is missing all the same.
     ChecksOff,
     /// rust-analyzer was still loading the workspace when the wait ran out.
     StillLoading,
@@ -50,9 +107,11 @@ pub enum Coverage {
 }
 
 impl Coverage {
-    /// Whether nothing was still going on that could add to the report.
+    /// Whether the report holds what the compiler has to say about the code
+    /// as it is now. Anything less must not pass for it: an empty list that
+    /// claims to be complete reads as "compiles".
     pub fn is_complete(self) -> bool {
-        matches!(self, Coverage::Checked | Coverage::ChecksOff)
+        self == Coverage::Checked
     }
 
     /// What a reader of the report has to know about it, if anything.
@@ -62,7 +121,8 @@ impl Coverage {
             Coverage::ChecksOff => Some(
                 "cargo check is turned off for this server (checkOnSave is false), so these are \
                  only the diagnostics rust-analyzer works out itself. Errors only the compiler \
-                 finds, such as borrow-check errors, are not among them.",
+                 finds, such as borrow-check errors, are not among them; an empty list does not \
+                 mean the code compiles. Asking again changes nothing: run cargo check.",
             ),
             Coverage::StillLoading => Some(
                 "rust-analyzer was still loading the workspace when this was reported, so these \
@@ -116,7 +176,6 @@ struct Asked {
     reach: Reach,
     /// rust-analyzer's checks as they stood just before the request.
     before: Flycheck,
-    at: Instant,
 }
 
 impl Asked {
@@ -206,14 +265,14 @@ impl RustAnalyzerClient {
     /// Diagnostics for `uri` from a cargo check that has seen the file as it
     /// is now, as far as one could be had.
     pub async fn fresh_diagnostics(&self, uri: &str) -> Result<FreshDiagnostics> {
-        let changes_before = self.code_changes.load(Ordering::Acquire);
+        let changes_before = self.changes_seen(Some(uri));
         let (coverage, mut published) = self.check_code_as_it_is(Some(uri)).await?;
         let items = self
             .analysed_and_published(uri, published.remove(uri).unwrap_or_default())
             .await?;
         Ok(FreshDiagnostics {
             items,
-            coverage: self.unless_changed_since(changes_before, coverage),
+            coverage: self.unless_changed_since(Some(uri), changes_before, coverage),
         })
     }
 
@@ -221,12 +280,12 @@ impl RustAnalyzerClient {
     /// cargo check that has seen the workspace as it is now, as far as one
     /// could be had.
     pub async fn fresh_workspace_diagnostics(&self) -> Result<FreshDiagnostics> {
-        let changes_before = self.code_changes.load(Ordering::Acquire);
+        let changes_before = self.changes_seen(None);
         let (coverage, published) = self.check_code_as_it_is(None).await?;
         let items = self.workspace_diagnostics(published).await?;
         Ok(FreshDiagnostics {
             items,
-            coverage: self.unless_changed_since(changes_before, coverage),
+            coverage: self.unless_changed_since(None, changes_before, coverage),
         })
     }
 
@@ -276,12 +335,29 @@ impl RustAnalyzerClient {
         }
     }
 
-    /// A report worked out while the code was seen to change is not a report
-    /// on the code as it is now, whatever the check said.
-    fn unless_changed_since(&self, changes_before: u64, coverage: Coverage) -> Coverage {
-        if coverage == Coverage::Checked
-            && self.code_changes.load(Ordering::Acquire) != changes_before
-        {
+    /// How often the code a report is about was seen to change so far: `uri`
+    /// alone, or any document for a report on the workspace.
+    ///
+    /// A report on one file is unsettled only by that file changing or going
+    /// away. Other files change whenever another caller is at work, and held
+    /// against every report they would leave none of them complete for as
+    /// long as anyone edits anything.
+    fn changes_seen(&self, uri: Option<&str>) -> u64 {
+        match uri {
+            Some(uri) => self.document_changes.lock().get(uri).copied().unwrap_or(0),
+            None => self.code_changes.load(Ordering::Acquire),
+        }
+    }
+
+    /// A report worked out while the code it is about was seen to change is
+    /// not a report on the code as it is now, whatever the check said.
+    fn unless_changed_since(
+        &self,
+        uri: Option<&str>,
+        changes_before: u64,
+        coverage: Coverage,
+    ) -> Coverage {
+        if coverage == Coverage::Checked && self.changes_seen(uri) != changes_before {
             warn!(
                 "The code changed while it was being checked; reporting that the check is not over"
             );
@@ -297,7 +373,7 @@ impl RustAnalyzerClient {
         // Read before anything is waited for: every check asked for from here
         // on has seen the caller's code.
         let asked_before = self.checks_asked.load(Ordering::Acquire);
-        let changes_before = self.code_changes.load(Ordering::Acquire);
+        let changes_before = self.changes_seen(uri);
 
         // A report on a workspace rust-analyzer is still loading covers the
         // part of it that has been reached, and a file it has not reached
@@ -346,7 +422,7 @@ impl RustAnalyzerClient {
             return Err(self.died_error().into());
         }
         Ok((
-            self.unless_changed_since(changes_before, coverage),
+            self.unless_changed_since(uri, changes_before, coverage),
             published,
         ))
     }
@@ -361,7 +437,6 @@ impl RustAnalyzerClient {
         deadline: Instant,
     ) -> Result<Coverage> {
         let reach = self.reach_of_a_check(uri);
-        let grace = Duration::from_millis(FLYCHECK_RESTART_GRACE_MILLIS);
         let mut progress = self.flycheck.subscribe();
 
         // The check to wait for. None is asked for when one that covers the
@@ -378,63 +453,44 @@ impl RustAnalyzerClient {
                 .filter(|left| left.covers(uri, asked_before));
         }
 
-        loop {
-            if Instant::now() >= deadline {
-                Self::leave_running(finished, asked);
-                return Ok(Coverage::CheckRunning);
-            }
-
-            if !covered && asked.is_none() {
-                match self
-                    .ask_until_started(&reach, &mut progress, deadline)
-                    .await?
-                {
-                    Start::Began(request) => asked = Some(*request),
-                    Start::Loading => return Ok(Coverage::StillLoading),
-                    Start::Never => return Ok(Coverage::NoCheck),
-                    Start::OutOfTime => return Ok(Coverage::CheckRunning),
-                }
-            }
-
-            let since = asked.as_ref().map(|request| &request.before);
-            if !self
-                .wait_for_checks_to_end(&mut progress, since, deadline)
-                .await
-            {
-                warn!(
-                    "The cargo check ({:?}) is still running, reporting early",
-                    uri
-                );
-                Self::leave_running(finished, asked);
-                return Ok(Coverage::CheckRunning);
-            }
-            // A reload ends the checks in flight, and none of them ran out.
-            if !self.is_loaded() {
-                return Ok(Coverage::StillLoading);
-            }
-
-            if let (Some(request), Reach::PackageOf(document)) = (&asked, &reach) {
-                // rust-analyzer checks one package at a time here, and a save
-                // of a document in another package takes the place of the
-                // check that was asked for: what ended may have been that
-                // one's. Saves from shortly before the request count too:
-                // rust-analyzer may have got round to them after it.
-                let window = request.at.checked_sub(grace).unwrap_or(request.at);
-                if self.flycheck.borrow().saved_another_since(window, document) {
-                    info!(
-                        "Another document was saved while {} was being checked; asking again",
-                        document
-                    );
-                    asked = None;
-                    continue;
-                }
-            }
-
-            if let Some(request) = &asked {
-                finished.record(&request.reach, request.number);
-            }
-            return Ok(Coverage::Checked);
+        if Instant::now() >= deadline {
+            Self::leave_running(finished, asked);
+            return Ok(Coverage::CheckRunning);
         }
+
+        if !covered && asked.is_none() {
+            match self
+                .ask_until_started(&reach, &mut progress, deadline)
+                .await?
+            {
+                Start::Began(request) => asked = Some(*request),
+                Start::Loading => return Ok(Coverage::StillLoading),
+                Start::Never => return Ok(Coverage::NoCheck),
+                Start::OutOfTime => return Ok(Coverage::CheckRunning),
+            }
+        }
+
+        let since = asked.as_ref().map(|request| &request.before);
+        if !self
+            .wait_for_checks_to_end(&mut progress, since, deadline)
+            .await
+        {
+            warn!(
+                "The cargo check ({:?}) is still running, reporting early",
+                uri
+            );
+            Self::leave_running(finished, asked);
+            return Ok(Coverage::CheckRunning);
+        }
+        // A reload ends the checks in flight, and none of them ran out.
+        if !self.is_loaded() {
+            return Ok(Coverage::StillLoading);
+        }
+
+        if let Some(request) = &asked {
+            finished.record(&request.reach, request.number);
+        }
+        Ok(Coverage::Checked)
     }
 
     /// Notes the check a caller ran out of time waiting for, for those after
@@ -456,9 +512,11 @@ impl RustAnalyzerClient {
         progress: &mut watch::Receiver<Flycheck>,
         deadline: Instant,
     ) -> Result<Start> {
-        let before = self.flycheck.borrow().clone();
+        // The number first: a caller that arrived before it is taken counts
+        // this check as one that saw its code, and `before` then has to be
+        // no older than that caller's arrival.
         let number = self.checks_asked.fetch_add(1, Ordering::AcqRel) + 1;
-        let at = Instant::now();
+        let before = self.flycheck.borrow().clone();
         // Without a document rust-analyzer checks every workspace it has.
         let params = match reach {
             Reach::Everything => json!({ "textDocument": null }),
@@ -499,7 +557,6 @@ impl RustAnalyzerClient {
                     number,
                     reach: reach.clone(),
                     before,
-                    at,
                 })));
             }
             if self.is_dead() {
@@ -782,45 +839,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_save_of_another_document_has_a_package_check_asked_for_again() {
-        let (client, _sink) = loaded_client(package_checks()).await;
-
-        let check = check_in_background(&client, Some(A));
-        until_asked(&client, 1).await;
-        // Another caller opens a document of another package: rust-analyzer
-        // drops the check asked for and checks that package instead.
-        client
-            .flycheck
-            .send_modify(|flycheck| flycheck.saved(B, Instant::now()));
-        play_check(&client, CHECK, SOON, SOON).await;
-
-        until_asked(&client, 2).await;
-        assert!(
-            !check.is_finished(),
-            "the check of the other package was taken for the one asked for"
-        );
-        play_check(&client, CHECK, SOON, SOON).await;
-        assert_eq!(check.await.unwrap(), Coverage::Checked);
-        assert_eq!(asks(&client), 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_save_of_the_document_itself_does_not_have_its_check_asked_for_again() {
-        let (client, _sink) = loaded_client(package_checks()).await;
-        // The save that goes with opening the document, just before the call.
-        client
-            .flycheck
-            .send_modify(|flycheck| flycheck.saved(A, Instant::now()));
-
-        let check = check_in_background(&client, Some(A));
-        until_asked(&client, 1).await;
-        play_check(&client, CHECK, SOON, SOON).await;
-
-        assert_eq!(check.await.unwrap(), Coverage::Checked);
-        assert_eq!(asks(&client), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn a_check_of_everything_covers_a_caller_that_waited_its_turn_for_another_document() {
         let (client, _sink) = loaded_client(Value::Null).await;
         let turn = client.check_turn.lock().await;
@@ -943,24 +961,53 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn a_change_seen_while_the_check_ran_leaves_the_report_unconfirmed() {
+    /// Has `uri` (or the workspace) checked by a check that runs to its end,
+    /// while `changed` is found changed on disk by another call.
+    async fn coverage_with_a_change_meanwhile(
+        uri: Option<&'static str>,
+        changed: &str,
+    ) -> Coverage {
         let (client, _sink) = loaded_client(Value::Null).await;
 
-        let check = check_in_background(&client, Some(A));
+        let check = check_in_background(&client, uri);
         until_asked(&client, 1).await;
         tokio::time::sleep(SOON).await;
         client
             .flycheck
             .send_modify(|flycheck| flycheck.begin(CHECK));
-        // Another call found a document changed on disk in the meantime.
-        client.code_changes.fetch_add(1, Ordering::AcqRel);
+        client.note_change_of(changed);
         tokio::time::sleep(SOON).await;
         client
             .flycheck
             .send_modify(|flycheck| flycheck.end(CHECK, Instant::now()));
 
-        assert_eq!(check.await.unwrap(), Coverage::CheckRunning);
+        check.await.unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_to_the_file_itself_while_the_check_ran_leaves_the_report_unconfirmed() {
+        assert_eq!(
+            coverage_with_a_change_meanwhile(Some(A), A).await,
+            Coverage::CheckRunning
+        );
+    }
+
+    /// Another file changing is another caller at work; held against a report
+    /// on this file, nobody's report would be complete while anyone edits.
+    #[tokio::test(start_paused = true)]
+    async fn a_change_to_another_file_while_the_check_ran_does_not_unsettle_a_report_on_one_file() {
+        assert_eq!(
+            coverage_with_a_change_meanwhile(Some(A), B).await,
+            Coverage::Checked
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_to_any_file_while_the_check_ran_leaves_a_workspace_report_unconfirmed() {
+        assert_eq!(
+            coverage_with_a_change_meanwhile(None, B).await,
+            Coverage::CheckRunning
+        );
     }
 
     /// Runs the wait for a check asked for now, in the background.
@@ -1080,7 +1127,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_save_by_another_caller_puts_the_end_of_the_wait_off() {
+    async fn a_reason_to_check_that_comes_up_during_the_wait_puts_its_end_off() {
         let client = client();
         let wait = wait_in_background(&client, Duration::from_secs(60));
         client
@@ -1088,15 +1135,18 @@ mod tests {
             .send_modify(|flycheck| flycheck.begin(CHECK));
         tokio::time::sleep(GRACE * 4).await;
 
-        // rust-analyzer will end this check and begin another for the save.
-        let saved = Instant::now();
-        client.flycheck.send_modify(|flycheck| flycheck.stir(saved));
+        // rust-analyzer will end this check and begin another: a second
+        // request, or the end of a load.
+        let stirred = Instant::now();
+        client
+            .flycheck
+            .send_modify(|flycheck| flycheck.stir(stirred));
         client
             .flycheck
             .send_modify(|flycheck| flycheck.end(CHECK, Instant::now()));
 
         assert!(wait.await.unwrap());
-        assert_eq!(Instant::now(), saved + GRACE);
+        assert_eq!(Instant::now(), stirred + GRACE);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1114,20 +1164,19 @@ mod tests {
     }
 
     #[test]
-    fn only_a_report_nothing_could_add_to_counts_as_complete() {
+    fn only_a_report_with_the_compiler_s_half_counts_as_complete() {
         assert!(Coverage::Checked.is_complete());
         assert!(Coverage::Checked.note().is_none());
-        // Complete for what the host asked for, but the reader has to know what is missing.
-        assert!(Coverage::ChecksOff.is_complete());
-        assert!(Coverage::ChecksOff.note().is_some());
         for partial in [
+            // Nothing more is coming, and still the compiler was not heard.
+            Coverage::ChecksOff,
             Coverage::StillLoading,
             Coverage::CheckRunning,
             Coverage::NoCheck,
             Coverage::PackageChecksOnly,
         ] {
-            assert!(!partial.is_complete());
-            assert!(partial.note().is_some());
+            assert!(!partial.is_complete(), "{partial:?}");
+            assert!(partial.note().is_some(), "{partial:?}");
         }
     }
 }

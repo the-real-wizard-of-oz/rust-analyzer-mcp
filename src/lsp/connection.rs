@@ -105,9 +105,6 @@ pub type FlycheckProgress = Arc<watch::Sender<Flycheck>>;
 /// token per workspace it checks.
 const FLYCHECK_TOKEN: &str = "rust-analyzer/flycheck/";
 
-/// How many saves are remembered for telling whose check a check was.
-const SAVES_REMEMBERED: usize = 32;
-
 /// What rust-analyzer has reported about its cargo checks, and when it was
 /// last given a reason to start one.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -120,14 +117,14 @@ pub struct Flycheck {
     /// How many checks have begun under each token heard of since the
     /// workspace was last loaded: one token per workspace rust-analyzer checks.
     begun: HashMap<String, u64>,
-    /// When rust-analyzer was last given a reason to start a check: a save or
-    /// a check request of ours, or the end of a workspace load.
+    /// How many workspace loads have ended. With each of them the counting
+    /// under `begun` starts over.
+    loads: u64,
+    /// When rust-analyzer was last given a reason to start a check: a check
+    /// request of ours, or the end of a workspace load.
     last_stir: Option<Instant>,
     /// When a check was last seen to end.
     last_end: Option<Instant>,
-    /// The last saves sent, oldest first. A save makes rust-analyzer check the
-    /// saved document's package, in place of whatever it was checking.
-    saves: VecDeque<(Instant, String)>,
     /// How many checks were asked for outright.
     asks: u64,
 }
@@ -158,6 +155,7 @@ impl Flycheck {
     pub fn loaded(&mut self, now: Instant) {
         self.stir(now);
         self.begun.clear();
+        self.loads += 1;
     }
 
     /// Records that a check was just asked for outright.
@@ -172,23 +170,6 @@ impl Flycheck {
         self.asks
     }
 
-    /// Records that `uri` was just saved, which is a reason to start a check
-    /// and says of which package.
-    pub fn saved(&mut self, uri: &str, now: Instant) {
-        self.stir(now);
-        if self.saves.len() == SAVES_REMEMBERED {
-            self.saves.pop_front();
-        }
-        self.saves.push_back((now, uri.to_string()));
-    }
-
-    /// Whether a document other than `uri` was saved after `since`.
-    pub fn saved_another_since(&self, since: Instant, uri: &str) -> bool {
-        self.saves
-            .iter()
-            .any(|(at, saved)| *at > since && saved != uri)
-    }
-
     /// Whether a check has begun since `earlier`.
     pub fn started_since(&self, earlier: &Self) -> bool {
         self.started > earlier.started
@@ -200,11 +181,18 @@ impl Flycheck {
     /// per workspace, and a check of one of them — begun for a reason of its
     /// own — is not yet the whole of what was asked for.
     pub fn every_check_started_since(&self, earlier: &Self) -> bool {
+        // A load in between emptied `begun`: what `earlier` counted under a
+        // token is no longer part of what is counted now.
+        let counted_anew = self.loads != earlier.loads;
         self.started_since(earlier)
-            && self
-                .begun
-                .iter()
-                .all(|(token, begun)| *begun > earlier.begun.get(token).copied().unwrap_or(0))
+            && self.begun.iter().all(|(token, begun)| {
+                let before = if counted_anew {
+                    0
+                } else {
+                    earlier.begun.get(token).copied().unwrap_or(0)
+                };
+                *begun > before
+            })
     }
 
     /// Whether no check is in flight.
@@ -937,17 +925,24 @@ mod tests {
         assert_eq!(flycheck.quiet_from(grace, restart), Some(ended + restart));
     }
 
+    /// A load makes rust-analyzer forget its checks, and the counting of them
+    /// starts over with it: the first check after the load has begun, however
+    /// many began under the same token before.
     #[tokio::test(start_paused = true)]
-    async fn a_save_counts_against_a_check_only_if_it_is_another_document_s_and_recent() {
+    async fn the_first_check_after_a_load_has_begun_though_more_began_before_it() {
+        let token = "rust-analyzer/flycheck/0";
         let mut flycheck = Flycheck::default();
-        let start = Instant::now();
-        flycheck.saved("file:///a.rs", start);
-        flycheck.saved("file:///b.rs", start + Duration::from_secs(1));
+        for _ in 0..3 {
+            flycheck.begin(token);
+            flycheck.end(token, Instant::now());
+        }
+        let before = flycheck.clone();
 
-        assert!(flycheck.saved_another_since(start, "file:///a.rs"));
-        assert!(!flycheck.saved_another_since(start + Duration::from_secs(1), "file:///a.rs"));
-        // The document's own save asks for the very check that is wanted.
-        assert!(!flycheck.saved_another_since(start, "file:///b.rs"));
+        flycheck.loaded(Instant::now());
+        assert!(!flycheck.every_check_started_since(&before));
+
+        flycheck.begin(token);
+        assert!(flycheck.every_check_started_since(&before));
     }
 
     #[tokio::test(start_paused = true)]
