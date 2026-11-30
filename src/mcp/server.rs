@@ -582,6 +582,22 @@ fn resolve_resource_uri(
     Some((default, uri.to_string()))
 }
 
+/// Canonicalises a JSON-RPC request id (string, number, or null) into a stable
+/// HashMap key. Numbers are stringified consistently so that `1` and `1.0` map
+/// to the same task. Disjoint `s::` / `n::` prefixes prevent a string id like
+/// `"n:1"` from colliding with the numeric id `1`.
+fn canonical_id_key(id: &Value) -> String {
+    match id {
+        Value::String(s) => format!("s::{}", s),
+        Value::Number(n) => format!("n::{}", n),
+        Value::Null => "null".to_string(),
+        other => format!(
+            "x::{}",
+            serde_json::to_string(other).unwrap_or_else(|_| "unknown".to_string())
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,21 +704,5 @@ mod tests {
         let extra = TempDir::new().unwrap();
         server.add_workspace(extra.path().to_path_buf()).await;
         assert_eq!(server.list_workspaces().await.len(), 2);
-    }
-}
-
-/// Canonicalises a JSON-RPC request id (string, number, or null) into a stable
-/// HashMap key. Numbers are stringified consistently so that `1` and `1.0` map
-/// to the same task. Disjoint `s::` / `n::` prefixes prevent a string id like
-/// `"n:1"` from colliding with the numeric id `1`.
-fn canonical_id_key(id: &Value) -> String {
-    match id {
-        Value::String(s) => format!("s::{}", s),
-        Value::Number(n) => format!("n::{}", n),
-        Value::Null => "null".to_string(),
-        other => format!(
-            "x::{}",
-            serde_json::to_string(other).unwrap_or_else(|_| "unknown".to_string())
-        ),
     }
 }

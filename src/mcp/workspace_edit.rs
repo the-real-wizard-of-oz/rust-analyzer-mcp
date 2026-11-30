@@ -117,7 +117,7 @@ pub(super) fn apply_workspace_edit_str(source: &str, edits: &[Value]) -> Result<
             new_text: edit.new_text,
         });
     }
-    placed.sort_by(|a, b| (b.start, b.end, b.index).cmp(&(a.start, a.end, a.index)));
+    placed.sort_by_key(|edit| std::cmp::Reverse((edit.start, edit.end, edit.index)));
     // Sorted from the back: each edit has to end where the one after it in
     // the text starts, or before.
     for pair in placed.windows(2) {
