@@ -50,7 +50,7 @@ fn move_args(to: &str) -> Value {
 }
 
 #[test]
-fn a_destination_that_climbs_out_through_a_directory_yet_to_be_created_is_refused() {
+fn a_destination_that_climbs_out_into_a_directory_yet_to_be_created_is_refused() {
     let nested = nested_crate();
     let mut server = server_in(&nested.workspace);
 
@@ -64,6 +64,35 @@ fn a_destination_that_climbs_out_through_a_directory_yet_to_be_created_is_refuse
         names_in(nested.temp.path()),
         ["ws"],
         "something was created outside"
+    );
+    assert!(
+        nested.workspace.join("src/a.rs").is_file(),
+        "the file was moved"
+    );
+}
+
+#[test]
+fn a_destination_that_climbs_out_of_a_directory_yet_to_be_created_is_refused() {
+    let nested = nested_crate();
+    let mut server = server_in(&nested.workspace);
+
+    // What `..` steps out of is not there to be looked at, so where the path
+    // ends up cannot be settled.
+    let error = server.tool_error(MOVE, move_args("new/../../escaped/x.rs"));
+
+    assert!(
+        error.contains("inside the workspace"),
+        "move_file answered: {error}"
+    );
+    assert_eq!(
+        names_in(nested.temp.path()),
+        ["ws"],
+        "something was created outside"
+    );
+    assert_eq!(
+        names_in(&nested.workspace),
+        ["Cargo.toml", "src"],
+        "something was created on the way"
     );
     assert!(
         nested.workspace.join("src/a.rs").is_file(),
@@ -137,4 +166,120 @@ fn a_file_uri_that_names_no_local_path_is_refused_rather_than_taken_for_a_relati
         json!({ "file_path": "file://elsewhere/src/lib.rs" }),
     );
     assert!(error.contains("file URI"), "symbols answered: {error}");
+}
+
+#[test]
+fn a_move_that_another_move_redirects_while_it_waits_stays_inside_the_workspace() {
+    let nested = nested_crate();
+    let outside = nested.temp.path().join("outside");
+    std::fs::create_dir(&outside).expect("outside is creatable");
+    // A directory that is harmless where it is, and a way out once it is
+    // called `newdir`: then `newdir/x` is the directory outside.
+    std::fs::create_dir(nested.workspace.join("d")).expect("d is creatable");
+    std::os::unix::fs::symlink(&outside, nested.workspace.join("d/x")).expect("symlink");
+    // rust-analyzer takes its time over the first move's edits, long enough
+    // for the second move to be asked for meanwhile.
+    let mut server = DirectServer::spawn_scripted(
+        &nested.workspace,
+        json!({
+            "quiescent_after_ms": 0,
+            "responses": {
+                "workspace/willRenameFiles": [
+                    { "result": null, "after_ms": 1500 },
+                    { "result": null }
+                ]
+            }
+        }),
+        &[],
+    );
+
+    let first = server.start_tool(MOVE, move_args("newdir/x/a.rs"));
+    let asked = std::time::Instant::now();
+    while server.received_count("workspace/willRenameFiles") == 0 {
+        assert!(
+            asked.elapsed() < std::time::Duration::from_secs(30),
+            "the first move never reached rust-analyzer"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let second = server.start_tool(MOVE, json!({ "from": "d", "to": "newdir" }));
+    let answers = server.responses_of(&[first, second]);
+
+    assert_eq!(
+        names_in(&outside),
+        Vec::<String>::new(),
+        "a file left the workspace; the moves answered {answers:?}"
+    );
+    let inside = [
+        nested.workspace.join("src/a.rs"),
+        nested.workspace.join("newdir/x/a.rs"),
+    ];
+    assert!(
+        inside.iter().any(|path| path.is_file()),
+        "the file is neither where it was nor where it was to go: {answers:?}"
+    );
+}
+
+#[test]
+fn a_symlink_given_as_the_source_is_what_moves_not_the_file_it_points_to() {
+    let nested = nested_crate();
+    std::os::unix::fs::symlink("a.rs", nested.workspace.join("src/alias.rs")).expect("symlink");
+    let mut server = server_in(&nested.workspace);
+
+    let moved = server.tool_payload(
+        MOVE,
+        json!({ "from": "src/alias.rs", "to": "src/moved.rs" }),
+    );
+
+    assert_eq!(moved["moved"]["from"], "src/alias.rs", "{moved}");
+    assert!(
+        nested.workspace.join("src/a.rs").is_file(),
+        "the file the link points to was moved"
+    );
+    assert!(
+        nested
+            .workspace
+            .join("src/moved.rs")
+            .symlink_metadata()
+            .expect("the destination exists")
+            .file_type()
+            .is_symlink(),
+        "the destination is not the link"
+    );
+    assert!(
+        nested
+            .workspace
+            .join("src/alias.rs")
+            .symlink_metadata()
+            .is_err(),
+        "the link is still where it was"
+    );
+}
+
+#[test]
+fn a_link_outside_the_workspace_is_not_moved_in_through_a_link_to_its_directory() {
+    let nested = nested_crate();
+    let outside = nested.temp.path().join("outside");
+    std::fs::create_dir(&outside).expect("outside is creatable");
+    // `out/back.rs` is a link that lies outside, to a file that lies inside.
+    std::os::unix::fs::symlink(nested.workspace.join("src/a.rs"), outside.join("back.rs"))
+        .expect("symlink");
+    std::os::unix::fs::symlink(&outside, nested.workspace.join("out")).expect("symlink");
+    let mut server = server_in(&nested.workspace);
+
+    let error = server.tool_error(MOVE, json!({ "from": "out/back.rs", "to": "src/b.rs" }));
+
+    assert!(
+        error.contains("inside the workspace"),
+        "move_file answered: {error}"
+    );
+    assert_eq!(
+        names_in(&outside),
+        ["back.rs"],
+        "the link outside was moved"
+    );
+    assert!(
+        nested.workspace.join("src/a.rs").is_file(),
+        "the file was moved"
+    );
 }

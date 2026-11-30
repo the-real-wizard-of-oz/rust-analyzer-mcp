@@ -28,6 +28,8 @@ pub struct DirectServer {
     next_id: u64,
     /// Where the scripted rust-analyzer records what it received.
     log: Option<PathBuf>,
+    /// Responses read while waiting for another one.
+    set_aside: Vec<Value>,
     _scratch: Option<TempDir>,
 }
 
@@ -121,6 +123,7 @@ impl DirectServer {
             responses,
             next_id: 0,
             log,
+            set_aside: Vec::new(),
             _scratch: None,
         };
         server.request(
@@ -211,6 +214,30 @@ impl DirectServer {
             answers[at] = Some(
                 serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_string())),
             );
+        }
+        answers.into_iter().flatten().collect()
+    }
+
+    /// The whole JSON-RPC responses of the calls started under `ids`, in that
+    /// order, errors included.
+    pub fn responses_of(&mut self, ids: &[u64]) -> Vec<Value> {
+        let mut answers: Vec<Option<Value>> = vec![None; ids.len()];
+        let mut waiting = std::mem::take(&mut self.set_aside).into_iter();
+        while answers.iter().any(Option::is_none) {
+            let message = waiting.next().unwrap_or_else(|| {
+                self.responses
+                    .recv_timeout(RESPONSE_TIMEOUT)
+                    .unwrap_or_else(|_| {
+                        panic!("not every call answered within {RESPONSE_TIMEOUT:?}")
+                    })
+            });
+            let at = message
+                .get("id")
+                .and_then(Value::as_u64)
+                .and_then(|id| ids.iter().position(|asked| *asked == id));
+            if let Some(at) = at {
+                answers[at] = Some(message);
+            }
         }
         answers.into_iter().flatten().collect()
     }

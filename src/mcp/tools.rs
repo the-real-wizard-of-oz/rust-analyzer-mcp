@@ -437,7 +437,7 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_move_file",
-            "Move a file or directory inside the workspace, fixing up `mod`-declarations and `use`-imports along the way. Sequence: rust-analyzer computes the WorkspaceEdit via workspace/willRenameFiles, the server applies that edit on disk, then physically renames the file. Returns { moved: { from, to }, edits: { files_changed: [{ uri, edits_applied }], total_edits } }. Both paths are relative to the workspace root unless absolute or a file: URI; both must lie inside the workspace once symlinks and `..` are resolved. Fails if the destination already exists.",
+            "Move a file or directory inside the workspace, fixing up `mod`-declarations and `use`-imports along the way. Sequence: rust-analyzer computes the WorkspaceEdit via workspace/willRenameFiles, the server applies that edit on disk, then physically renames the file. Returns { moved: { from, to }, edits: { files_changed: [{ uri, edits_applied }], total_edits } }. Both paths are relative to the workspace root unless absolute or a file: URI; both must lie inside the workspace once symlinks and `..` are resolved. A source that is a symlink is moved as the link; what it points to stays in place. If any edit is refused, nothing is written and nothing is moved. Fails if the destination already exists.",
             json!({
                 "type": "object",
                 "properties": {

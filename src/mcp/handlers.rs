@@ -761,6 +761,16 @@ async fn handle_move_file(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> R
     }
 
     let ws = server.resolve_workspace(&args).await?;
+
+    // One move at a time. Where the endpoints lie is settled below, and then
+    // rust-analyzer is asked for the edits, which takes a while; a second move
+    // let in meanwhile could turn a directory on the checked path into a way
+    // out of the workspace. One turn for every workspace of this process,
+    // since two of them can lie one inside the other. This holds the line
+    // against this server's own calls only: another process that rearranges
+    // the workspace during a move is not guarded against.
+    let _turn = DISK_WRITES.lock().await;
+
     let workspace_root = ws.root_clone();
     let canonical_root = workspace_root.canonicalize().map_err(|e| {
         anyhow!(
@@ -770,33 +780,17 @@ async fn handle_move_file(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> R
         )
     })?;
 
-    let from_abs = resolve_under_workspace(&workspace_root, &from)?;
-    let to_abs = resolve_under_workspace(&workspace_root, &to)?;
-
-    if !from_abs.exists() {
-        return Err(anyhow!("Source path does not exist: {}", from));
-    }
+    let from_given = resolve_under_workspace(&workspace_root, &from)?;
+    let to_given = resolve_under_workspace(&workspace_root, &to)?;
 
     // Both endpoints must stay inside the workspace; we never want
     // willRenameFiles or the physical mv to escape. Where each really lies is
     // settled before anything is created or moved.
-    let from_canon = from_abs
-        .canonicalize()
-        .map_err(|e| anyhow!("Source path {} cannot be resolved: {}", from, e))?;
-    if !from_canon.starts_with(&canonical_root) {
-        return Err(anyhow!("Source must be inside the workspace: {}", from));
-    }
-    let to_abs = resolve_as_far_as_it_exists(&to_abs)
-        .map_err(|e| anyhow!("Destination must be inside the workspace: {} ({})", to, e))?;
-    if !to_abs.starts_with(&canonical_root) {
-        return Err(anyhow!("Destination must be inside the workspace: {}", to));
-    }
-    if to_abs.exists() {
-        return Err(anyhow!("Destination already exists: {}", to));
-    }
+    let from_path = settle_source(&from_given, &canonical_root, &from)?;
+    let to_path = settle_destination(&to_given, &canonical_root, &to)?;
 
-    let from_uri = crate::uri::path_to_uri(&from_canon)?;
-    let to_uri = crate::uri::path_to_uri(&to_abs)?;
+    let from_uri = crate::uri::path_to_uri(&from_path)?;
+    let to_uri = crate::uri::path_to_uri(&to_path)?;
 
     // Ensure rust-analyzer is up so it can compute the edit. We don't need to
     // didOpen the moving file — willRenameFiles is workspace-level.
@@ -804,17 +798,29 @@ async fn handle_move_file(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> R
     ensure_index_ready_for_edit(&client).await?;
     let edit = client.will_rename_files(&from_uri, &to_uri).await?;
 
+    // Settled again now that the waiting is over, and nothing is written
+    // unless both still lie where they were found to lie.
+    if settle_source(&from_given, &canonical_root, &from)? != from_path
+        || settle_destination(&to_given, &canonical_root, &to)? != to_path
+    {
+        return Err(anyhow!(
+            "The workspace changed under the move of {} to {}; nothing was moved",
+            from,
+            to
+        ));
+    }
+
     let report = if edit.is_null() {
         super::workspace_edit::ApplyReport::default()
     } else {
         apply_workspace_edit(&edit, &canonical_root)?
     };
 
-    if let Some(parent) = to_abs.parent() {
-        std::fs::create_dir_all(parent)
+    if let Some(parent) = to_path.parent() {
+        create_missing_dirs(&canonical_root, parent)
             .map_err(|e| anyhow!("Failed to create destination dir: {}", e))?;
     }
-    std::fs::rename(&from_canon, &to_abs)
+    std::fs::rename(&from_path, &to_path)
         .map_err(|e| anyhow!("Failed to rename {} → {}: {}", from, to, e))?;
 
     // Refresh rust-analyzer's view: drop the old URI plus every modified URI
@@ -831,6 +837,114 @@ async fn handle_move_file(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> R
             "total_edits": report.total_edits,
         }
     }))
+}
+
+/// Held by a tool for as long as it settles where to write and writes there.
+static DISK_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The path `move_file` moves: the directory `given` lies in with symlinks and
+/// `..` resolved, and its name in there. Resolving the name as well would move
+/// the file a symlink points to and leave the link behind, pointing at nothing.
+///
+/// Both have to lie inside the workspace: the entry that moves, and for a
+/// symlink what it points to, which is the code rust-analyzer's edits are about.
+fn settle_source(
+    given: &Path,
+    canonical_root: &Path,
+    as_asked: &str,
+) -> Result<std::path::PathBuf> {
+    let outside = || anyhow!("Source must be inside the workspace: {}", as_asked);
+    if given.symlink_metadata().is_err() {
+        return Err(anyhow!("Source path does not exist: {}", as_asked));
+    }
+    let target = given
+        .canonicalize()
+        .map_err(|e| anyhow!("Source path {} cannot be resolved: {}", as_asked, e))?;
+    if !target.starts_with(canonical_root) {
+        return Err(outside());
+    }
+    // A path with no name of its own (`src/..`, the root) is what it resolves to.
+    let (Some(parent), Some(name)) = (given.parent(), given.file_name()) else {
+        return Ok(target);
+    };
+    let entry = parent
+        .canonicalize()
+        .map_err(|e| anyhow!("Source path {} cannot be resolved: {}", as_asked, e))?
+        .join(name);
+    if !entry.starts_with(canonical_root) {
+        return Err(outside());
+    }
+    Ok(entry)
+}
+
+/// Where `move_file` moves to: `given` as far as it exists with symlinks and
+/// `..` resolved, the rest as named. It has to lie inside the workspace and
+/// must not be there yet, not even as a symlink to nothing.
+fn settle_destination(
+    given: &Path,
+    canonical_root: &Path,
+    as_asked: &str,
+) -> Result<std::path::PathBuf> {
+    let resolved = resolve_as_far_as_it_exists(given).map_err(|e| {
+        anyhow!(
+            "Destination must be inside the workspace: {} ({})",
+            as_asked,
+            e
+        )
+    })?;
+    if !resolved.starts_with(canonical_root) {
+        return Err(anyhow!(
+            "Destination must be inside the workspace: {}",
+            as_asked
+        ));
+    }
+    if resolved.symlink_metadata().is_ok() {
+        return Err(anyhow!("Destination already exists: {}", as_asked));
+    }
+    Ok(resolved)
+}
+
+/// Create the directories of `dir` below `canonical_root` that are missing, one
+/// at a time, each only after the one above it was looked at.
+///
+/// `create_dir_all` follows whatever it finds on the way, so a symlink put
+/// where a directory was expected would have it create directories wherever
+/// the link points. Here a symlink on the way is refused, and nothing is
+/// created below it.
+fn create_missing_dirs(canonical_root: &Path, dir: &Path) -> Result<()> {
+    let below = dir
+        .strip_prefix(canonical_root)
+        .map_err(|_| anyhow!("{} is not inside the workspace", dir.display()))?;
+    let mut at = canonical_root.to_path_buf();
+    for component in below.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(anyhow!("{} is not a plain path", dir.display()));
+        };
+        at.push(name);
+        // Looked at again after creating: if something else got there first,
+        // what it put there is judged like anything found there.
+        for _ in 0..2 {
+            match at.symlink_metadata() {
+                Ok(found) if found.file_type().is_symlink() => {
+                    return Err(anyhow!("{} is a symlink", at.display()));
+                }
+                Ok(found) if found.is_dir() => break,
+                Ok(_) => return Err(anyhow!("{} is not a directory", at.display())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match std::fs::create_dir(&at) {
+                        Ok(()) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => return Err(anyhow!("{}: {}", at.display(), e)),
+                    }
+                }
+                Err(e) => return Err(anyhow!("{}: {}", at.display(), e)),
+            }
+        }
+        if !at.symlink_metadata().is_ok_and(|found| found.is_dir()) {
+            return Err(anyhow!("{} is not a directory", at.display()));
+        }
+    }
+    Ok(())
 }
 
 /// Resolve a tool-supplied path against the workspace root. Absolute paths and
@@ -1614,4 +1728,62 @@ fn format_workspace_diagnostics(workspace_root: &Path, result: &Value) -> Value 
         summary,
     })
     .expect("WorkspaceDiagnostics always serializes to JSON")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_directories_are_created_below_what_is_there() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+
+        create_missing_dirs(&root, &root.join("src/deep/er")).unwrap();
+
+        assert!(root.join("src/deep/er").is_dir());
+    }
+
+    #[test]
+    fn no_directory_is_created_through_a_symlink_found_on_the_way() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp = temp.path().canonicalize().unwrap();
+        let (root, outside) = (temp.join("ws"), temp.join("outside"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        // Where the path was settled this was no symlink, or it would have
+        // been resolved; it became one afterwards.
+        std::os::unix::fs::symlink(&outside, root.join("new")).unwrap();
+
+        let refused = create_missing_dirs(&root, &root.join("new/deep/er")).unwrap_err();
+
+        assert!(refused.to_string().contains("is a symlink"), "{refused}");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_file_where_a_directory_is_needed_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::fs::write(root.join("taken"), "").unwrap();
+
+        let refused = create_missing_dirs(&root, &root.join("taken/below")).unwrap_err();
+
+        assert!(
+            refused.to_string().contains("is not a directory"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_directory_outside_the_root_is_not_created() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp = temp.path().canonicalize().unwrap();
+        let root = temp.join("ws");
+        std::fs::create_dir(&root).unwrap();
+
+        assert!(create_missing_dirs(&root, &temp.join("elsewhere/below")).is_err());
+        assert!(!temp.join("elsewhere").exists());
+    }
 }

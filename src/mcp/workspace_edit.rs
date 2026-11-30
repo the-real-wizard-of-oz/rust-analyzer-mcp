@@ -1,9 +1,10 @@
 //! Server-side application of LSP `WorkspaceEdit`s.
 //!
 //! Used by `move_file` to materialize the import/mod-decl fixes that
-//! `workspace/willRenameFiles` returns. Reads each affected file, applies its
+//! `workspace/willRenameFiles` returns. Reads each affected file and applies its
 //! `TextEdit`s from the end of the file to its start (so earlier edits stay
-//! position-stable), and writes the file back.
+//! position-stable). The files are written back only once the edits of every
+//! one of them were worked out, so a refused edit leaves all of them as they were.
 //!
 //! Two safety constraints:
 //! - Every edit URI must resolve to a path inside `workspace_root` — guards against an upstream
@@ -45,6 +46,16 @@ pub(super) fn apply_workspace_edit(edit: &Value, workspace_root: &Path) -> Resul
     let ops = collect_edits(edit);
     let mut report = ApplyReport::default();
 
+    // Worked out for every file before any is written: an edit that is refused
+    // must not leave the files before it rewritten, half a change that fits
+    // neither the old place of the moved file nor the new one.
+    struct Pending {
+        path: std::path::PathBuf,
+        original: String,
+        updated: String,
+    }
+    let mut pending: Vec<Pending> = Vec::new();
+
     for op in ops {
         let path = crate::uri::uri_to_path(&op.uri)
             .ok_or_else(|| anyhow!("WorkspaceEdit URI is not a file:// URI: {}", op.uri))?;
@@ -56,18 +67,32 @@ pub(super) fn apply_workspace_edit(edit: &Value, workspace_root: &Path) -> Resul
             ));
         }
 
-        let original = std::fs::read_to_string(&canonical_path)
-            .map_err(|e| anyhow!("Failed to read {}: {}", canonical_path.display(), e))?;
-        let updated = apply_workspace_edit_str(&original, &op.edits)?;
-        if updated != original {
-            std::fs::write(&canonical_path, &updated)
-                .map_err(|e| anyhow!("Failed to write {}: {}", canonical_path.display(), e))?;
+        // A file listed a second time is edited as the first entry leaves it.
+        match pending.iter_mut().find(|file| file.path == canonical_path) {
+            Some(file) => file.updated = apply_workspace_edit_str(&file.updated, &op.edits)?,
+            None => {
+                let original = std::fs::read_to_string(&canonical_path)
+                    .map_err(|e| anyhow!("Failed to read {}: {}", canonical_path.display(), e))?;
+                let updated = apply_workspace_edit_str(&original, &op.edits)?;
+                pending.push(Pending {
+                    path: canonical_path,
+                    original,
+                    updated,
+                });
+            }
         }
         report.total_edits += op.edits.len();
         report.files.push(FileApplyEntry {
             uri: op.uri,
             edits_applied: op.edits.len(),
         });
+    }
+
+    for file in &pending {
+        if file.updated != file.original {
+            std::fs::write(&file.path, &file.updated)
+                .map_err(|e| anyhow!("Failed to write {}: {}", file.path.display(), e))?;
+        }
     }
     Ok(report)
 }
@@ -652,5 +677,59 @@ mod tests {
         let err = apply_workspace_edit(&edit, dir.path()).unwrap_err();
         assert!(err.to_string().contains("outside workspace"));
         assert_eq!(fs::read_to_string(&target).unwrap(), "x");
+    }
+
+    fn replace_first_three(target: &Path, lines: std::ops::Range<u32>, text: &str) -> Value {
+        json!({
+            "textDocument": { "uri": crate::uri::path_to_uri(target).unwrap() },
+            "edits": lines.map(|line| json!({
+                "range": {
+                    "start": { "line": line, "character": 0 },
+                    "end": { "line": line, "character": 3 }
+                },
+                "newText": text
+            })).collect::<Vec<_>>()
+        })
+    }
+
+    #[test]
+    fn no_file_is_written_when_the_edits_of_a_later_one_are_refused() {
+        let dir = TempDir::new().unwrap();
+        let (first, second) = (dir.path().join("first.rs"), dir.path().join("second.rs"));
+        fs::write(&first, "mod foo;\n").unwrap();
+        fs::write(&second, "use foo;\n").unwrap();
+
+        // The second file has one line; an edit on its third is refused.
+        let edit = json!({
+            "documentChanges": [
+                replace_first_three(&first, 0..1, "pub"),
+                replace_first_three(&second, 2..3, "pub"),
+            ]
+        });
+        let err = apply_workspace_edit(&edit, dir.path()).unwrap_err();
+
+        assert!(err.to_string().contains("out of range"), "{err}");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "mod foo;\n");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "use foo;\n");
+    }
+
+    #[test]
+    fn no_file_is_written_when_a_later_one_lies_outside_the_workspace() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let (first, second) = (dir.path().join("first.rs"), outside.path().join("evil.rs"));
+        fs::write(&first, "mod foo;\n").unwrap();
+        fs::write(&second, "use foo;\n").unwrap();
+
+        let edit = json!({
+            "documentChanges": [
+                replace_first_three(&first, 0..1, "pub"),
+                replace_first_three(&second, 0..1, "pub"),
+            ]
+        });
+        let err = apply_workspace_edit(&edit, dir.path()).unwrap_err();
+
+        assert!(err.to_string().contains("outside workspace"), "{err}");
+        assert_eq!(fs::read_to_string(&first).unwrap(), "mod foo;\n");
     }
 }
