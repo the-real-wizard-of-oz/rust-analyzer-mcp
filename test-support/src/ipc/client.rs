@@ -15,6 +15,12 @@ use super::server::socket_path;
 /// Maximum attempts for a tool call whose previous attempts failed on a transient timeout.
 const TOOL_CALL_ATTEMPTS: u32 = 3;
 
+/// JSON-RPC's "internal error", the code the MCP server gives every failed tool call.
+const JSONRPC_INTERNAL_ERROR: i64 = -32603;
+
+/// How the MCP server's message for a timed-out LSP request starts; the LSP method follows.
+const LSP_TIMEOUT_PREFIX: &str = "LSP request timeout: ";
+
 /// Size past which a daemon's log file is rotated before launching another daemon.
 const MAX_DAEMON_LOG_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -256,8 +262,12 @@ pub struct McpError {
 
 impl McpError {
     /// Whether this is the MCP server's LSP request timeout, which is transient under load.
-    fn is_transient_timeout(&self) -> bool {
-        self.code == -1 && self.message == "Request timeout"
+    ///
+    /// The server reports every failed tool call as a JSON-RPC internal error and puts the
+    /// cause in the message, so the message has to tell a timeout from a failure that a
+    /// retry cannot help, such as rust-analyzer having exited.
+    pub fn is_transient_timeout(&self) -> bool {
+        self.code == JSONRPC_INTERNAL_ERROR && self.message.starts_with(LSP_TIMEOUT_PREFIX)
     }
 }
 
@@ -306,10 +316,15 @@ mod tests {
         })
     }
 
+    /// The error the MCP server answers a tool call with when its LSP request timed out.
     fn timeout_error() -> Value {
         json!({
             "jsonrpc": "2.0",
-            "error": { "code": -1, "message": "Request timeout", "data": null }
+            "error": {
+                "code": -32603,
+                "message": "LSP request timeout: textDocument/documentSymbol",
+                "data": null
+            }
         })
     }
 
@@ -358,7 +373,7 @@ mod tests {
             .call_tool("rust_analyzer_symbols", json!({"file_path": "src/lib.rs"}))
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("Request timeout"));
+        assert!(error.to_string().contains("LSP request timeout"));
         drop(client);
         assert_eq!(server.join().unwrap().len(), TOOL_CALL_ATTEMPTS as usize);
     }
@@ -377,6 +392,24 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("Missing tool name"));
+        drop(client);
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn call_tool_does_not_retry_other_internal_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let died = json!({
+            "jsonrpc": "2.0",
+            "error": { "code": -32603, "message": "rust-analyzer process exited", "data": null }
+        });
+        let (mut client, server) = fake_client(dir.path(), vec![died]);
+
+        let error = client
+            .call_tool("rust_analyzer_symbols", json!({"file_path": "src/lib.rs"}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("process exited"));
         drop(client);
         assert_eq!(server.join().unwrap().len(), 1);
     }
