@@ -255,7 +255,7 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_rename",
-            "Rename a symbol at a specific position. Returns a WorkspaceEdit with the changes that should be applied.",
+            "Rename a symbol at a specific position. Nothing is changed on disk: the result is the WorkspaceEdit to apply, or null if there is nothing to rename there. Its `documentChanges` list holds text edits per file (`textDocument.uri` + `edits`, columns in UTF-16 code units) and can also hold file operations: renaming a module yields `{ \"kind\": \"rename\", \"oldUri\", \"newUri\" }` for its file, which must be carried out as well, in list order.",
             json!({
                 "type": "object",
                 "properties": {

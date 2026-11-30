@@ -18,7 +18,7 @@ use anyhow::{anyhow, Result};
 use serde_json::Value;
 use std::path::Path;
 
-use crate::position::byte_offset;
+use crate::{lsp::RustAnalyzerClient, position::byte_offset};
 
 #[derive(Debug, Default, serde::Serialize)]
 pub(super) struct ApplyReport {
@@ -194,6 +194,86 @@ fn collect_edits(edit: &Value) -> Vec<EditOp> {
     Vec::new()
 }
 
+/// Make a rename that moves files whole again.
+///
+/// rust-analyzer answers such a rename -- of a module, whose file is renamed with
+/// it -- with the file operation alone when the client has said it sends
+/// `workspace/willRenameFiles`: it expects the client to ask that once it
+/// carries out the move, and withholds the text edits so they are not made
+/// twice. We do send that request (`move_file`), so the edit a caller gets from
+/// `rename` would be missing every `mod` declaration and path that has to
+/// change. Asking on the caller's behalf puts them back.
+pub(super) async fn complete_file_renames(
+    client: &RustAnalyzerClient,
+    edit: Value,
+) -> Result<Value> {
+    let moves = file_renames_without_text_edits(&edit);
+    if moves.is_empty() {
+        return Ok(edit);
+    }
+
+    let mut companions = Vec::with_capacity(moves.len());
+    for (old_uri, new_uri) in &moves {
+        companions.push(client.will_rename_files(old_uri, new_uri).await?);
+    }
+    Ok(insert_text_edits(edit, &companions))
+}
+
+/// The `(oldUri, newUri)` of every file rename in `edit`, if `edit` carries no
+/// text edits at all. One that does was worked out in full and is left alone.
+fn file_renames_without_text_edits(edit: &Value) -> Vec<(String, String)> {
+    let Some(changes) = edit.get("documentChanges").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    if changes.iter().any(|change| change.get("kind").is_none()) {
+        return Vec::new();
+    }
+
+    changes
+        .iter()
+        .filter(|change| change["kind"] == "rename")
+        .filter_map(|change| {
+            Some((
+                change.get("oldUri")?.as_str()?.to_string(),
+                change.get("newUri")?.as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// `edit` with the text edits of `companions` placed ahead of its first file
+/// rename: they name files by the URIs they have before the move.
+fn insert_text_edits(mut edit: Value, companions: &[Value]) -> Value {
+    // All of them were worked out against the same, unedited files, so the edits
+    // to one file belong in one entry however many answers they came from.
+    let mut per_file: Vec<EditOp> = Vec::new();
+    for op in companions.iter().flat_map(collect_edits) {
+        match per_file.iter_mut().find(|known| known.uri == op.uri) {
+            Some(known) => known.edits.extend(op.edits),
+            None => per_file.push(op),
+        }
+    }
+
+    let Some(changes) = edit
+        .get_mut("documentChanges")
+        .and_then(Value::as_array_mut)
+    else {
+        return edit;
+    };
+    let first_rename = changes
+        .iter()
+        .position(|change| change["kind"] == "rename")
+        .unwrap_or(changes.len());
+    let text_edits = per_file.into_iter().map(|op| {
+        serde_json::json!({
+            "textDocument": { "uri": op.uri, "version": null },
+            "edits": op.edits,
+        })
+    });
+    changes.splice(first_rename..first_rename, text_edits);
+    edit
+}
+
 /// LSP `Position { line, character }` → byte offset into `text`, with
 /// `character` counted in UTF-16 code units. Returns `None` if the position is
 /// on a line past the end of the text; a column past the end of its line gives
@@ -296,6 +376,105 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("out of range"), "{error}");
+    }
+
+    fn replace(line: u32, from: u32, to: u32, new_text: &str) -> Value {
+        json!({
+            "range": {
+                "start": { "line": line, "character": from },
+                "end": { "line": line, "character": to }
+            },
+            "newText": new_text
+        })
+    }
+
+    fn module_rename() -> Value {
+        json!({
+            "documentChanges": [
+                { "kind": "rename", "oldUri": "file:///p/src/types.rs", "newUri": "file:///p/src/kinds.rs" }
+            ]
+        })
+    }
+
+    #[test]
+    fn a_file_rename_gets_its_text_edits_ahead_of_the_move() {
+        let edit = module_rename();
+        assert_eq!(
+            file_renames_without_text_edits(&edit),
+            vec![(
+                "file:///p/src/types.rs".to_string(),
+                "file:///p/src/kinds.rs".to_string()
+            )]
+        );
+
+        let companion = json!({
+            "documentChanges": [
+                {
+                    "textDocument": { "uri": "file:///p/src/lib.rs", "version": 3 },
+                    "edits": [replace(0, 8, 13, "kinds")]
+                },
+                {
+                    "textDocument": { "uri": "file:///p/src/utils.rs", "version": null },
+                    "edits": [replace(0, 11, 16, "kinds")]
+                }
+            ]
+        });
+        let whole = insert_text_edits(edit, &[companion]);
+        let changes = whole["documentChanges"].as_array().unwrap();
+
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0]["textDocument"]["uri"], "file:///p/src/lib.rs");
+        assert_eq!(changes[0]["edits"], json!([replace(0, 8, 13, "kinds")]));
+        assert_eq!(changes[1]["textDocument"]["uri"], "file:///p/src/utils.rs");
+        assert_eq!(changes[2]["kind"], "rename");
+    }
+
+    #[test]
+    fn edits_to_one_file_from_several_answers_share_one_entry() {
+        let edit = json!({
+            "documentChanges": [
+                { "kind": "rename", "oldUri": "file:///p/src/a.rs", "newUri": "file:///p/src/x.rs" },
+                { "kind": "rename", "oldUri": "file:///p/src/b.rs", "newUri": "file:///p/src/y.rs" }
+            ]
+        });
+        // The older `changes` shape, which a server may still answer with.
+        let first = json!({ "changes": { "file:///p/src/lib.rs": [replace(0, 4, 5, "x")] } });
+        let second = json!({
+            "documentChanges": [{
+                "textDocument": { "uri": "file:///p/src/lib.rs", "version": null },
+                "edits": [replace(1, 4, 5, "y")]
+            }]
+        });
+
+        let whole = insert_text_edits(edit, &[first, second, Value::Null]);
+        let changes = whole["documentChanges"].as_array().unwrap();
+
+        assert_eq!(changes.len(), 3);
+        assert_eq!(
+            changes[0]["edits"],
+            json!([replace(0, 4, 5, "x"), replace(1, 4, 5, "y")])
+        );
+        assert_eq!(changes[1]["kind"], "rename");
+        assert_eq!(changes[2]["kind"], "rename");
+    }
+
+    #[test]
+    fn an_edit_that_already_has_its_text_edits_is_not_asked_about_again() {
+        let whole = json!({
+            "documentChanges": [
+                {
+                    "textDocument": { "uri": "file:///p/src/lib.rs", "version": null },
+                    "edits": [replace(0, 8, 13, "kinds")]
+                },
+                { "kind": "rename", "oldUri": "file:///p/src/types.rs", "newUri": "file:///p/src/kinds.rs" }
+            ]
+        });
+        assert!(file_renames_without_text_edits(&whole).is_empty());
+
+        // Neither is a plain rename, which moves no file, nor "nothing to rename".
+        let plain = json!({ "changes": { "file:///p/src/lib.rs": [replace(0, 3, 6, "bar")] } });
+        assert!(file_renames_without_text_edits(&plain).is_empty());
+        assert!(file_renames_without_text_edits(&Value::Null).is_empty());
     }
 
     #[test]

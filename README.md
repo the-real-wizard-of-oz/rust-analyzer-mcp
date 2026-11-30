@@ -220,7 +220,8 @@ In a multi-workspace setup every tool accepts an optional `workspace_id` argumen
 
 ### Refactoring & edits
 
-- **`rename`** — Rename a symbol; returns a `WorkspaceEdit` to apply.
+- **`rename`** — Rename a symbol; returns a `WorkspaceEdit` to apply. Renaming a module also
+  returns the rename of its file, after the text edits that go with it.
 - **`prepare_rename`** — Check whether a symbol is renameable; returns the renameable range or
   null.
 - **`code_actions`** — Available quick fixes/refactorings for a range.

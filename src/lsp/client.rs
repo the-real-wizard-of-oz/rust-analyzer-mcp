@@ -463,6 +463,13 @@ impl RustAnalyzerClient {
                     },
                     "fileOperations": {
                         "willRename": true
+                    },
+                    // Renaming a module renames its file, which rust-analyzer refuses to work
+                    // out at all for a client that has not said it understands file operations.
+                    "workspaceEdit": {
+                        "documentChanges": true,
+                        "resourceOperations": ["create", "rename", "delete"],
+                        "failureHandling": "abort"
                     }
                 },
                 "window": {

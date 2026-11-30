@@ -26,7 +26,7 @@ use super::{
         WORKSPACE_DIAGNOSTICS_DEFAULT_LIMIT, WORKSPACE_SYMBOL_DEFAULT_LIMIT,
     },
     workspace::WorkspaceEntry,
-    workspace_edit::apply_workspace_edit,
+    workspace_edit::{apply_workspace_edit, complete_file_renames},
 };
 
 /// Tool-argument extractors. Each one validates a single named argument and
@@ -245,7 +245,8 @@ pub async fn handle_tool_call(
                 .ok_or_else(|| anyhow!("Missing new_name"))?
                 .to_string();
             with_doc(server, &args, move |c, uri| async move {
-                c.rename(&uri, line, ch, &new_name).await
+                let edit = c.rename(&uri, line, ch, &new_name).await?;
+                complete_file_renames(&c, edit).await
             })
             .await
         }
