@@ -56,6 +56,9 @@ pub fn workspace_load_wait() -> Duration {
     )
 }
 
+/// How many of rust-analyzer's last stderr lines are kept to explain an exit.
+pub const STDERR_TAIL_LINES: usize = 20;
+
 /// How often the process monitor task checks whether rust-analyzer is still alive.
 pub const PROCESS_MONITOR_INTERVAL_MILLIS: u64 = 500;
 

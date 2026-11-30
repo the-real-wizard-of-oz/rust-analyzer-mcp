@@ -16,7 +16,8 @@ beyond that comes from the JSON in $FAKE_RA_SCENARIO:
                                         {"hang": true}          never answer
                                         {"die": {"stderr": "...", "code": n}}
 
-Requests without a scripted step are answered with `null`. Every message
+Requests without a scripted step are answered with `null` (`initialize` with
+empty capabilities). Every message
 received, and each status sent, is appended to $FAKE_RA_LOG as one JSON line.
 """
 import json
@@ -92,7 +93,7 @@ while True:
             break
         continue
 
-    if method == "initialize":
+    if method == "initialize" and method not in responses:
         send({"jsonrpc": "2.0", "id": message["id"], "result": {"capabilities": {}}})
         continue
 

@@ -92,8 +92,10 @@ impl WorkspaceEntry {
         }
 
         // If we're replacing a dead client, that counts as a restart.
-        if guard.as_ref().is_some_and(|c| c.is_dead()) {
-            self.record_restart()?;
+        if let Some(dead) = guard.as_ref().filter(|c| c.is_dead()) {
+            // When restarting is refused, the last exit is the reason to give.
+            self.record_restart()
+                .map_err(|e| anyhow!("{e}. The last one: {}", dead.died_error()))?;
             warn!(
                 "rust-analyzer process for workspace {} died; restarting",
                 self.id

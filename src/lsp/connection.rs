@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -15,7 +15,7 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    config::{PROCESS_MONITOR_INTERVAL_MILLIS, QUIESCENT_TOKEN},
+    config::{PROCESS_MONITOR_INTERVAL_MILLIS, QUIESCENT_TOKEN, STDERR_TAIL_LINES},
     lsp::error::LspError,
     protocol::lsp::LSPResponse,
 };
@@ -26,6 +26,10 @@ pub type ResponseSender = oneshot::Sender<Result<Value, LspError>>;
 /// `watch::Sender` so late subscribers see the latest value (level-triggered).
 pub type ProgressMap = Arc<parking_lot::Mutex<HashMap<String, watch::Sender<bool>>>>;
 pub type SharedStdin = Arc<Mutex<Option<BufWriter<ChildStdin>>>>;
+/// The last lines rust-analyzer wrote to stderr, oldest first.
+pub type StderrTail = Arc<parking_lot::Mutex<VecDeque<String>>>;
+/// Set once rust-analyzer has exited: the `ProcessDied` error that says how.
+pub type ExitReport = Arc<parking_lot::Mutex<Option<LspError>>>;
 
 pub struct PendingEntry {
     pub method: String,
@@ -116,9 +120,10 @@ pub fn start_handlers(
     diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
     diagnostics_changed: Arc<Notify>,
     progress: ProgressMap,
+    stderr_tail: StderrTail,
 ) {
     // Log stderr in background.
-    tokio::spawn(handle_stderr(stderr));
+    tokio::spawn(handle_stderr(stderr, stderr_tail));
 
     // Start response handler task.
     tokio::spawn(handle_stdout(
@@ -131,7 +136,18 @@ pub fn start_handlers(
     ));
 }
 
-async fn handle_stderr(stderr: tokio::process::ChildStderr) {
+/// Longest stderr line kept for an exit report; a longer one is cut.
+const STDERR_TAIL_LINE_CHARS: usize = 500;
+
+fn remember_stderr_line(tail: &StderrTail, line: &str) {
+    let mut tail = tail.lock();
+    if tail.len() == STDERR_TAIL_LINES {
+        tail.pop_front();
+    }
+    tail.push_back(line.chars().take(STDERR_TAIL_LINE_CHARS).collect());
+}
+
+async fn handle_stderr(stderr: tokio::process::ChildStderr, tail: StderrTail) {
     let mut reader = BufReader::new(stderr);
     let mut buffer = String::new();
 
@@ -151,7 +167,10 @@ async fn handle_stderr(stderr: tokio::process::ChildStderr) {
 
         let trimmed = buffer.trim();
         if !trimmed.is_empty() {
-            debug!("rust-analyzer stderr: {}", trimmed);
+            // Not `debug!`: rust-analyzer says little here, and when it exits,
+            // this is where it said why. The log runs at info by default.
+            info!("rust-analyzer stderr: {}", trimmed);
+            remember_stderr_line(&tail, trimmed);
         }
     }
 }
@@ -401,13 +420,15 @@ fn handle_progress(json_value: &Value, progress: &ProgressMap) {
 
 /// Watches the rust-analyzer subprocess. When the process exits — for any
 /// reason other than an explicit shutdown that already removed it from the
-/// mutex — flips `process_died`, clears the `Child` slot, and fails every
-/// pending request with `LspError::ProcessDied` so callers don't hang on a
-/// dead transport.
+/// mutex — records how in `exit_report`, flips `process_died`, clears the
+/// `Child` slot, and fails every pending request with that report so callers
+/// don't hang on a dead transport.
 pub fn spawn_process_monitor(
     process: Arc<Mutex<Option<Child>>>,
     process_died: Arc<AtomicBool>,
     pending: PendingRequests,
+    stderr_tail: StderrTail,
+    exit_report: ExitReport,
 ) {
     tokio::spawn(async move {
         let interval = Duration::from_millis(PROCESS_MONITOR_INTERVAL_MILLIS);
@@ -421,34 +442,38 @@ pub fn spawn_process_monitor(
                 return;
             };
 
-            match child.try_wait() {
-                Ok(None) => {} // still running
+            let status = match child.try_wait() {
+                Ok(None) => continue, // still running
                 Ok(Some(status)) => {
                     warn!("rust-analyzer process exited: {:?}", status);
-                    *guard = None;
-                    drop(guard);
-                    process_died.store(true, Ordering::Release);
-                    drain_pending_with_process_died(&pending);
-                    return;
+                    Some(status.to_string())
                 }
                 Err(e) => {
                     warn!("Error polling rust-analyzer status: {}", e);
-                    *guard = None;
-                    drop(guard);
-                    process_died.store(true, Ordering::Release);
-                    drain_pending_with_process_died(&pending);
-                    return;
+                    None
                 }
+            };
+            *guard = None;
+            drop(guard);
+
+            // The stderr reader is a task of its own; give it a moment to
+            // take in what rust-analyzer wrote on its way out.
+            tokio::time::sleep(STDERR_DRAIN_GRACE).await;
+            let last_output: Vec<String> = stderr_tail.lock().iter().cloned().collect();
+            let report = LspError::process_died(status.as_deref(), &last_output);
+
+            // The report first: whoever sees `process_died` reads it next.
+            *exit_report.lock() = Some(report.clone());
+            process_died.store(true, Ordering::Release);
+            for (_id, entry) in pending.drain() {
+                let _ = entry.sender.send(Err(report.clone()));
             }
+            return;
         }
     });
 }
 
-fn drain_pending_with_process_died(pending: &PendingRequests) {
-    for (_id, entry) in pending.drain() {
-        let _ = entry.sender.send(Err(LspError::ProcessDied));
-    }
-}
+const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(50);
 
 /// The answer to a request rust-analyzer made of us.
 ///
@@ -575,6 +600,20 @@ mod tests {
 
     fn quiescent_state(progress: &ProgressMap) -> Option<bool> {
         progress.lock().get(QUIESCENT_TOKEN).map(|tx| *tx.borrow())
+    }
+
+    #[test]
+    fn only_the_last_stderr_lines_are_kept_and_long_ones_are_cut() {
+        let tail: StderrTail = Arc::new(parking_lot::Mutex::new(VecDeque::new()));
+        for n in 0..STDERR_TAIL_LINES + 5 {
+            remember_stderr_line(&tail, &format!("line {n}"));
+        }
+        remember_stderr_line(&tail, &"x".repeat(STDERR_TAIL_LINE_CHARS + 100));
+
+        let kept = tail.lock();
+        assert_eq!(kept.len(), STDERR_TAIL_LINES);
+        assert_eq!(kept.front().map(String::as_str), Some("line 6"));
+        assert_eq!(kept.back().map(String::len), Some(STDERR_TAIL_LINE_CHARS));
     }
 
     #[test]

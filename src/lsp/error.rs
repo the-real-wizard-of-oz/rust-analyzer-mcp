@@ -29,13 +29,32 @@ pub enum LspError {
     Cancelled,
     #[error("LSP request timeout: {0}")]
     Timeout(String),
-    #[error("rust-analyzer process exited")]
-    ProcessDied,
+    /// `detail` is empty or starts with a space: how rust-analyzer exited and
+    /// what it wrote last, as far as known. Build it with [`LspError::process_died`].
+    #[error("rust-analyzer process exited{detail}")]
+    ProcessDied { detail: String },
     #[error("LSP transport error: {0}")]
     Transport(String),
 }
 
 impl LspError {
+    /// The error for a rust-analyzer that is gone, carrying the only account
+    /// there is of why: its exit status and the last lines it wrote to stderr.
+    pub fn process_died(status: Option<&str>, last_output: &[String]) -> Self {
+        let mut detail = String::new();
+        if let Some(status) = status {
+            detail.push_str(&format!(" ({status})"));
+        }
+        if !last_output.is_empty() {
+            detail.push_str(". Its last output:");
+            for line in last_output {
+                detail.push_str("\n  ");
+                detail.push_str(line);
+            }
+        }
+        LspError::ProcessDied { detail }
+    }
+
     pub fn from_lsp_error(method: &str, error: &serde_json::Value) -> Self {
         let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(-32603);
         let message = error
@@ -108,6 +127,27 @@ mod tests {
             "textDocument/hover",
             &json!({ "code": code, "message": message }),
         )
+    }
+
+    #[test]
+    fn a_dead_rust_analyzer_is_reported_with_its_status_and_last_output() {
+        let died = LspError::process_died(
+            Some("exit status: 101"),
+            &[
+                "thread 'main' panicked".to_string(),
+                "index out of bounds".to_string(),
+            ],
+        );
+        assert_eq!(
+            died.to_string(),
+            "rust-analyzer process exited (exit status: 101). Its last output:\n  \
+             thread 'main' panicked\n  index out of bounds"
+        );
+
+        assert_eq!(
+            LspError::process_died(None, &[]).to_string(),
+            "rust-analyzer process exited"
+        );
     }
 
     #[test]

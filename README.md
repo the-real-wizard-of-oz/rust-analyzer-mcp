@@ -357,7 +357,10 @@ workspace keeps the un-prefixed form for backwards compatibility.
   when there is no symbol at the position.
 - **Subprocess auto-restart.** If rust-analyzer crashes mid-session the server detects the
   exit, respawns the subprocess, re-applies the workspace-init handshake, and re-opens the
-  documents that were open at crash time.
+  documents that were open at crash time. A call that rust-analyzer's exit cost its answer
+  fails with `rust-analyzer process exited`, followed by the exit status and the last lines
+  rust-analyzer wrote to stderr — also when it cannot be started at all. The same lines go to
+  the server's log at `info` level.
 - **External-edit sync.** When a tool is called for a file that has changed on disk (e.g.
   edited via the host's filesystem tools), the server forwards `textDocument/didChange` so
   rust-analyzer sees the new content. Note: tools that don't open the document themselves

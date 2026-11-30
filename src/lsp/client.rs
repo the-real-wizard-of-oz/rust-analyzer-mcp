@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::{hash_map::DefaultHasher, HashMap, HashSet},
+    collections::{hash_map::DefaultHasher, HashMap, HashSet, VecDeque},
     hash::{Hash, Hasher},
     path::PathBuf,
     process::Stdio,
@@ -19,15 +19,22 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    config::{request_timeout, QUIESCENT_TOKEN, REQUEST_ATTEMPTS},
+    config::{request_timeout, PROCESS_MONITOR_INTERVAL_MILLIS, QUIESCENT_TOKEN, REQUEST_ATTEMPTS},
     lsp::{
-        connection::{PendingEntry, PendingRequests, PendingTracker, ProgressMap, SharedStdin},
+        connection::{
+            ExitReport, PendingEntry, PendingRequests, PendingTracker, ProgressMap, SharedStdin,
+            StderrTail,
+        },
         error::LspError,
     },
     protocol::lsp::LSPRequest,
     uri,
     util::canonicalize_path,
 };
+
+/// How long a failure that an exit would explain waits for the monitor task's
+/// verdict: one poll interval plus the time it gives stderr to drain.
+const EXIT_VERDICT_GRACE: Duration = Duration::from_millis(PROCESS_MONITOR_INTERVAL_MILLIS + 250);
 
 tokio::task_local! {
     /// MCP request id (canonical key form) of the request handler that owns
@@ -75,6 +82,11 @@ pub struct RustAnalyzerClient {
     /// Set by the monitor task when rust-analyzer's process has exited. The MCP
     /// server polls this to decide whether to restart the client.
     pub(super) process_died: Arc<AtomicBool>,
+    /// The last lines rust-analyzer wrote to stderr; with its exit status the
+    /// only account of why it exited.
+    pub(super) stderr_tail: StderrTail,
+    /// How rust-analyzer exited, set by the monitor task before `process_died`.
+    pub(super) exit_report: ExitReport,
 }
 
 impl RustAnalyzerClient {
@@ -95,6 +107,8 @@ impl RustAnalyzerClient {
             progress: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             held_back_saves: parking_lot::Mutex::new(HashSet::new()),
             process_died: Arc::new(AtomicBool::new(false)),
+            stderr_tail: Arc::new(parking_lot::Mutex::new(VecDeque::new())),
+            exit_report: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
 
@@ -108,7 +122,47 @@ impl RustAnalyzerClient {
         self.process_died.load(Ordering::Acquire)
     }
 
+    /// The error to report for a rust-analyzer that has exited: how it exited
+    /// and what it wrote last, as far as the monitor task got hold of it.
+    pub fn died_error(&self) -> LspError {
+        self.exit_report
+            .lock()
+            .clone()
+            .unwrap_or_else(|| LspError::process_died(None, &[]))
+    }
+
+    /// Whether rust-analyzer turns out to have exited within `grace`. Used
+    /// after a failure that an exit would explain (a broken pipe, a failed
+    /// handshake): the monitor task notices an exit only at its next poll.
+    async fn exited_within(&self, grace: Duration) -> bool {
+        let deadline = std::time::Instant::now() + grace;
+        while !self.is_dead() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        true
+    }
+
+    /// Start rust-analyzer and complete the LSP handshake.
+    ///
+    /// A rust-analyzer that exits right away (not installed for the toolchain,
+    /// a broken wrapper) fails the handshake with a broken pipe or a dropped
+    /// request. What it wrote before exiting is the useful part, so that is
+    /// what a failed start reports when the process is gone.
     pub async fn start(&self) -> Result<()> {
+        match self.start_and_initialize().await {
+            Ok(()) => Ok(()),
+            Err(e) if self.exited_within(EXIT_VERDICT_GRACE).await => {
+                debug!("rust-analyzer start failed with: {}", e);
+                Err(anyhow::Error::new(self.died_error()))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn start_and_initialize(&self) -> Result<()> {
         info!(
             "Starting rust-analyzer process in workspace: {}",
             self.workspace_root.display()
@@ -174,6 +228,7 @@ impl RustAnalyzerClient {
             Arc::clone(&self.diagnostics),
             Arc::clone(&self.diagnostics_changed),
             Arc::clone(&self.progress),
+            Arc::clone(&self.stderr_tail),
         );
 
         *self.process.lock().await = Some(child);
@@ -184,6 +239,8 @@ impl RustAnalyzerClient {
             Arc::clone(&self.process),
             Arc::clone(&self.process_died),
             Arc::clone(&self.pending_requests),
+            Arc::clone(&self.stderr_tail),
+            Arc::clone(&self.exit_report),
         );
 
         // Initialize LSP.
@@ -332,13 +389,20 @@ impl RustAnalyzerClient {
                 self.pending_requests.take(id);
                 return Err(LspError::Transport("no stdin available".to_string()));
             };
-            if let Err(e) = stdin.write_all(message.as_bytes()).await {
+            let written = match stdin.write_all(message.as_bytes()).await {
+                Ok(()) => stdin.flush().await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = written {
+                drop(stdin_lock);
                 self.pending_requests.take(id);
+                // Writing to a rust-analyzer that just exited fails before the
+                // monitor task has noticed the exit; say that it exited, and
+                // why, rather than "broken pipe".
+                if self.exited_within(EXIT_VERDICT_GRACE).await {
+                    return Err(self.died_error());
+                }
                 return Err(LspError::Transport(format!("write: {}", e)));
-            }
-            if let Err(e) = stdin.flush().await {
-                self.pending_requests.take(id);
-                return Err(LspError::Transport(format!("flush: {}", e)));
             }
         }
 

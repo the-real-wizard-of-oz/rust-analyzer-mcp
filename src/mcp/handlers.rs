@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 use crate::{
     config::workspace_load_wait,
     diagnostics::format_diagnostics,
-    lsp::{LspError, RustAnalyzerClient},
+    lsp::RustAnalyzerClient,
     protocol::mcp::{ContentItem, ToolResult},
 };
 
@@ -195,7 +195,7 @@ fn still_loading(
 ) -> anyhow::Error {
     // The wait also ends when rust-analyzer exits; that is the thing to report then.
     if client.is_dead() {
-        return anyhow::Error::new(LspError::ProcessDied);
+        return anyhow::Error::new(client.died_error());
     }
     let waited = if limit.is_zero() {
         String::new()
