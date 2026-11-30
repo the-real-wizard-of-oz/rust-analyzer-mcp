@@ -83,7 +83,7 @@ impl SnippetCtx {
             self.capped = true;
             return None;
         }
-        let path = uri_to_path(uri)?;
+        let path = crate::uri::uri_to_path(uri)?;
         let start_line = range.get("start")?.get("line")?.as_u64()? as usize;
         let end_line = range.get("end")?.get("line")?.as_u64()? as usize;
         let ctx = self.ctx_lines;
@@ -131,16 +131,6 @@ impl SnippetCtx {
         }
         Some(snippet)
     }
-}
-
-/// Strip `file://` and decode percent-escapes good enough for the file URIs
-/// rust-analyzer emits (we control the encoding side via
-/// `WorkspaceEntry::open_document_if_needed`, which just `format!`s the path —
-/// no percent-encoding is added there). Stays a thin function so a future
-/// move to a proper URL crate is local.
-fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let stripped = uri.strip_prefix("file://")?;
-    Some(PathBuf::from(stripped))
 }
 
 /// Walk a value and attach a `snippet` sibling to every object that looks like
@@ -257,7 +247,7 @@ mod tests {
     }
 
     fn uri_for(file: &tempfile::NamedTempFile) -> String {
-        format!("file://{}", file.path().display())
+        crate::uri::path_to_uri(file.path()).unwrap()
     }
 
     #[test]

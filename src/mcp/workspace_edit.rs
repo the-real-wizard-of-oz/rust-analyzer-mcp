@@ -15,7 +15,7 @@
 
 use anyhow::{anyhow, Result};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Default, serde::Serialize)]
 pub(super) struct ApplyReport {
@@ -43,7 +43,7 @@ pub(super) fn apply_workspace_edit(edit: &Value, workspace_root: &Path) -> Resul
     let mut report = ApplyReport::default();
 
     for op in ops {
-        let path = uri_to_path(&op.uri)
+        let path = crate::uri::uri_to_path(&op.uri)
             .ok_or_else(|| anyhow!("WorkspaceEdit URI is not a file:// URI: {}", op.uri))?;
         let canonical_path = path.canonicalize().unwrap_or_else(|_| path.clone());
         if !canonical_path.starts_with(&canonical_root) {
@@ -218,11 +218,6 @@ fn position_to_byte(text: &str, line: u32, character: u32) -> Option<usize> {
     None
 }
 
-fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let stripped = uri.strip_prefix("file://")?;
-    Some(PathBuf::from(stripped))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,7 +324,7 @@ mod tests {
 
         let edit = json!({
             "documentChanges": [{
-                "textDocument": { "uri": format!("file://{}", target.display()) },
+                "textDocument": { "uri": crate::uri::path_to_uri(&target).unwrap() },
                 "edits": [{
                     "range": {
                         "start": { "line": 0, "character": 4 },
@@ -354,7 +349,7 @@ mod tests {
 
         let edit = json!({
             "documentChanges": [{
-                "textDocument": { "uri": format!("file://{}", target.display()) },
+                "textDocument": { "uri": crate::uri::path_to_uri(&target).unwrap() },
                 "edits": [{
                     "range": {
                         "start": { "line": 0, "character": 0 },

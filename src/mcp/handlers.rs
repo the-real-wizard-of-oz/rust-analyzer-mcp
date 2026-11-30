@@ -561,9 +561,6 @@ async fn primary_detail(
     let Some(uri_str) = location.get("uri").and_then(Value::as_str) else {
         return Value::Null;
     };
-    let Some(file_path) = uri_to_path_for_open(uri_str) else {
-        return Value::Null;
-    };
     let Some(range) = location.get("range") else {
         return Value::Null;
     };
@@ -584,7 +581,7 @@ async fn primary_detail(
         return Value::Null;
     };
 
-    let opened_uri = match ws.open_document_if_needed(&file_path).await {
+    let opened_uri = match ws.open_document_if_needed(uri_str).await {
         Ok(u) => u,
         Err(_) => return Value::Null,
     };
@@ -599,13 +596,6 @@ async fn primary_detail(
         "type_definition": type_def_res.unwrap_or(Value::Null),
         "location": location.clone(),
     })
-}
-
-/// Strip `file://` so the resulting absolute path can be passed to
-/// `open_document_if_needed` (which `workspace_root.join`s it; an absolute
-/// second argument wins, so the workspace root is harmless filler).
-fn uri_to_path_for_open(uri: &str) -> Option<String> {
-    uri.strip_prefix("file://").map(str::to_string)
 }
 
 /// Move a file or directory inside the workspace, fixing up `mod`-decls and
@@ -661,8 +651,8 @@ async fn handle_move_file(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> R
         return Err(anyhow!("Destination must be inside the workspace: {}", to));
     }
 
-    let from_uri = format!("file://{}", from_canon.display());
-    let to_uri = format!("file://{}", to_abs.display());
+    let from_uri = crate::uri::path_to_uri(&from_canon)?;
+    let to_uri = crate::uri::path_to_uri(&to_abs)?;
 
     // Ensure rust-analyzer is up so it can compute the edit. We don't need to
     // didOpen the moving file — willRenameFiles is workspace-level.
@@ -698,10 +688,10 @@ async fn handle_move_file(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> R
     }))
 }
 
-/// Resolve a tool-supplied path against the workspace root. Absolute paths are
-/// kept; relative paths are joined to `workspace_root`.
+/// Resolve a tool-supplied path against the workspace root. Absolute paths and
+/// `file:` URIs are kept; relative paths are joined to `workspace_root`.
 fn resolve_under_workspace(workspace_root: &Path, p: &str) -> std::path::PathBuf {
-    let path = std::path::PathBuf::from(p);
+    let path = crate::uri::uri_to_path(p).unwrap_or_else(|| std::path::PathBuf::from(p));
     if path.is_absolute() {
         path
     } else {

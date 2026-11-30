@@ -3,6 +3,7 @@ pub mod diagnostics;
 pub mod lsp;
 pub mod mcp;
 pub mod protocol;
+pub mod uri;
 pub mod util;
 
 pub use mcp::RustAnalyzerMCPServer;

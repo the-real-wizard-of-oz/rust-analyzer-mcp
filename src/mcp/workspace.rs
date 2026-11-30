@@ -12,6 +12,7 @@ use tracing::warn;
 use crate::{
     config::{MAX_RESTART_COUNT, RESTART_WINDOW_SECS},
     lsp::RustAnalyzerClient,
+    uri,
     util::canonicalize_path,
 };
 
@@ -124,13 +125,21 @@ impl WorkspaceEntry {
         self.client.read().await.as_ref().map(Arc::clone)
     }
 
+    /// The absolute path a tool call means by `file_path`: a path relative to
+    /// the workspace root, an absolute path, or a `file:` URI. Tool results
+    /// name files by URI, and callers hand those straight back.
+    pub fn resolve_path(&self, file_path: &str) -> PathBuf {
+        let path = match uri::uri_to_path(file_path) {
+            Some(path) => path,
+            // Joining an absolute path onto the root yields that path, so this covers both.
+            None => self.root.read().join(file_path),
+        };
+        uri::absolute(&path)
+    }
+
     pub async fn open_document_if_needed(&self, file_path: &str) -> Result<String> {
-        let workspace_root = self.root.read().clone();
-        let absolute_path = workspace_root.join(file_path);
-        let absolute_path = absolute_path
-            .canonicalize()
-            .unwrap_or_else(|_| absolute_path.clone());
-        let uri = format!("file://{}", absolute_path.display());
+        let absolute_path = self.resolve_path(file_path);
+        let uri = uri::path_to_uri(&absolute_path)?;
 
         let client = self.ensure_client_started().await?;
 
@@ -341,6 +350,35 @@ mod tests {
         fs::create_dir_all(dir.path().join("src")).unwrap();
         fs::write(dir.path().join("src/lib.rs"), "// empty\n").unwrap();
         WorkspaceEntry::new("ws-test".to_string(), dir.path().to_path_buf())
+    }
+
+    #[test]
+    fn file_paths_are_resolved_however_they_are_spelled() {
+        let dir = TempDir::new().unwrap();
+        let odd = dir.path().join("wörk space");
+        fs::create_dir_all(odd.join("src")).unwrap();
+        fs::write(odd.join("src/lib.rs"), "// empty\n").unwrap();
+        let entry = WorkspaceEntry::new("ws-test".to_string(), odd.clone());
+
+        let absolute = entry.root_clone().join("src/lib.rs");
+        let as_uri = uri::path_to_uri(&absolute).unwrap();
+        assert!(as_uri.contains("w%C3%B6rk%20space"), "{as_uri}");
+
+        for spelling in ["src/lib.rs", absolute.to_str().unwrap(), as_uri.as_str()] {
+            assert_eq!(entry.resolve_path(spelling), absolute, "{spelling}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_does_not_exist_still_resolves() {
+        // Nothing to canonicalize against; the error belongs to whoever reads the file.
+        let dir = TempDir::new().unwrap();
+        let entry = make_workspace(&dir, "demo");
+
+        assert_eq!(
+            entry.resolve_path("src/nowhere.rs"),
+            entry.root_clone().join("src/nowhere.rs")
+        );
     }
 
     #[test]

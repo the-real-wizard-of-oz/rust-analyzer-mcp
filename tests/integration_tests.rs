@@ -6,4 +6,5 @@ mod integration {
     mod restart;
     mod resync;
     mod shared_test;
+    mod unusual_paths;
 }

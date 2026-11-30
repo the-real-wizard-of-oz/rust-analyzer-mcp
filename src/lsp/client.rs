@@ -25,6 +25,7 @@ use crate::{
         error::LspError,
     },
     protocol::lsp::LSPRequest,
+    uri,
     util::canonicalize_path,
 };
 
@@ -361,7 +362,7 @@ impl RustAnalyzerClient {
     async fn initialize(&self) -> Result<()> {
         let init_params = json!({
             "processId": std::process::id(),
-            "rootUri": format!("file://{}", self.workspace_root.display()),
+            "rootUri": uri::path_to_uri(&self.workspace_root)?,
             "initializationOptions": {
                 "cargo": {
                     "buildScripts": {
@@ -690,7 +691,7 @@ impl RustAnalyzerClient {
         }
 
         let checks = snapshot.into_iter().map(|(uri, known_mtime)| async move {
-            let path = uri_to_local_path(&uri)?;
+            let path = uri::uri_to_path(&uri)?;
             let current_mtime = tokio::fs::metadata(&path)
                 .await
                 .ok()
@@ -828,13 +829,6 @@ impl Resync {
             Resync::Changed { uri, .. } | Resync::Vanished { uri } => uri,
         }
     }
-}
-
-/// Inverse of the `format!("file://{}", path.display())` we use everywhere to
-/// build document URIs. Deliberately not a general URI parser — we only ever
-/// resolve URIs we minted ourselves, which are never percent-encoded.
-fn uri_to_local_path(uri: &str) -> Option<PathBuf> {
-    uri.strip_prefix("file://").map(PathBuf::from)
 }
 
 fn hash_content(content: &str) -> u64 {
