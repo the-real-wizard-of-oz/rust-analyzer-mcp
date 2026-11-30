@@ -86,6 +86,23 @@ async fn a_setting_that_names_nothing_is_refused() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_forgotten_value_or_a_value_for_a_switch_is_refused() -> Result<()> {
+    for (line, named) in [
+        (&["--features", "--no-default-features"][..], "--features"),
+        (&["--all-features=false"][..], "--all-features"),
+    ] {
+        let output = run(line).await?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert_eq!(output.status.code(), Some(2), "{line:?}: {output:?}");
+        assert!(stderr.contains(named), "{line:?}: {stderr}");
+        assert!(output.stdout.is_empty(), "{line:?}: {output:?}");
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_second_workspace_is_refused() -> Result<()> {
     let output = run(&["/one", "/two"]).await?;
 
@@ -96,6 +113,24 @@ async fn a_second_workspace_is_refused() -> Result<()> {
     );
 
     Ok(())
+}
+
+/// The one way to name a workspace whose path starts with `-`: after the options have ended.
+#[test]
+fn a_workspace_whose_name_starts_with_a_dash_is_served_after_the_options_end() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    std::fs::create_dir(dir.path().join("-weird")).expect("workspace is creatable");
+    let mut server = super::direct::DirectServer::spawn_scripted_with_options(
+        dir.path(),
+        serde_json::json!({}),
+        &["--all-features", "--", "-weird"],
+        &[],
+    );
+
+    let listed = server.tool_payload("rust_analyzer_list_workspaces", serde_json::json!({}));
+
+    let root = listed["workspaces"][0]["root"].as_str().unwrap_or_default();
+    assert!(root.ends_with("/-weird"), "{listed}");
 }
 
 /// Runs the binary with `args` and its stdin held open, and waits for it to exit by itself.

@@ -75,11 +75,16 @@ impl Settings {
     /// command line.
     ///
     /// The value is read as JSON, and taken for a string when it is not any other JSON value --
-    /// so `check.command=clippy` means what it looks like it means.
+    /// so `check.command=clippy` means what it looks like it means. The key may carry the
+    /// `rust-analyzer.` prefix it has in an editor's settings file.
     pub fn set(&mut self, assignment: &str) -> Result<()> {
         let Some((key, value)) = assignment.split_once('=') else {
             bail!("--config needs a KEY=VALUE, such as check.command=clippy");
         };
+        // An editor's settings file names these `rust-analyzer.check.command`. Kept, the prefix
+        // would nest the setting under a `rust-analyzer` key that rust-analyzer ignores without
+        // a word.
+        let key = key.strip_prefix("rust-analyzer.").unwrap_or(key);
         if key.is_empty() || key.split('.').any(str::is_empty) {
             bail!("'{key}' is not a setting name");
         }
@@ -285,6 +290,22 @@ mod tests {
         // `checkOnSave` is a bare boolean by default, and a path through it has to make it an
         // object rather than sit next to it.
         assert_eq!(settings.to_json()["checkOnSave"], json!({ "enable": true }));
+    }
+
+    #[test]
+    fn a_setting_may_be_named_the_way_an_editor_s_settings_file_names_it() {
+        let mut editor_spelling = Settings::default();
+        editor_spelling
+            .set("rust-analyzer.check.command=clippy")
+            .unwrap();
+        let mut plain = Settings::default();
+        plain.set("check.command=clippy").unwrap();
+
+        assert_eq!(editor_spelling.to_json(), plain.to_json());
+        assert_eq!(editor_spelling.to_json()["check"]["command"], "clippy");
+        // The prefix alone names no setting.
+        assert!(Settings::default().set("rust-analyzer.=1").is_err());
+        assert!(Settings::default().set("rust-analyzer=1").is_ok());
     }
 
     #[test]

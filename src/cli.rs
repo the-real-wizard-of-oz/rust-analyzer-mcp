@@ -20,7 +20,8 @@ Options:
       --no-default-features  Leave the manifest's default features out
       --config <KEY=VALUE>   Set any rust-analyzer setting, such as --config check.command=clippy.
                              VALUE is read as JSON, or taken for a string if it is not JSON. May
-                             be given more than once; a later one wins over an earlier one
+                             be given more than once; a later one wins over an earlier one. KEY
+                             may carry the rust-analyzer. prefix it has in an editor's settings
   -h, --help                 Print help
   -V, --version              Print version
 
@@ -71,10 +72,16 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Action> {
             };
 
             match name {
-                "-h" | "--help" => return Ok(Action::Help),
-                "-V" | "--version" => return Ok(Action::Version),
-                "--all-features" => settings.enable_all_features()?,
-                "--no-default-features" => settings.disable_default_features()?,
+                "-h" | "--help" => return no_value(name, &inline).map(|()| Action::Help),
+                "-V" | "--version" => return no_value(name, &inline).map(|()| Action::Version),
+                "--all-features" => {
+                    no_value(name, &inline)?;
+                    settings.enable_all_features()?
+                }
+                "--no-default-features" => {
+                    no_value(name, &inline)?;
+                    settings.disable_default_features()?
+                }
                 "--features" => settings.enable_features(&value(name, inline, &mut args)?)?,
                 "--config" => settings.set(&value(name, inline, &mut args)?)?,
                 _ => bail!("unknown option '{option}'"),
@@ -109,8 +116,22 @@ fn value(
     let Some(value) = value.to_str() else {
         bail!("{name}'s value is not valid UTF-8");
     };
+    // The next option is what follows a forgotten value. Taking it for the value would drop
+    // that option without a word and, for `--features`, enable a feature of its name.
+    if value.starts_with('-') {
+        bail!("{name} needs a value, and '{value}' is an option; write {name}=VALUE for a value that starts with '-'");
+    }
 
     Ok(value.to_string())
+}
+
+/// Refuses a value written after a switch: `--all-features=false` would otherwise switch every
+/// feature on.
+fn no_value(name: &str, inline: &Option<String>) -> Result<()> {
+    if inline.is_some() {
+        bail!("{name} takes no value");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -162,6 +183,36 @@ mod tests {
                 Some(PathBuf::from(path)),
                 "{path}"
             );
+        }
+    }
+
+    #[test]
+    fn an_option_is_never_taken_for_the_value_of_the_one_before_it() {
+        for line in [
+            &["--features", "--no-default-features"][..],
+            &["--features", "--help"][..],
+            &["--config", "--all-features"][..],
+            &["--features", "-V"][..],
+        ] {
+            let refused = parse(args(line)).unwrap_err().to_string();
+            assert!(refused.contains("needs a value"), "{line:?}: {refused}");
+        }
+
+        // Written with `=` there is no doubt what the value is.
+        assert!(parse(args(&["--config=check.extraArgs=--offline"])).is_ok());
+    }
+
+    #[test]
+    fn a_switch_refuses_a_value_instead_of_ignoring_it() {
+        for line in [
+            &["--all-features=false"][..],
+            &["--no-default-features=false"][..],
+            &["--help=x"][..],
+            &["--version=1"][..],
+            &["-h=x"][..],
+        ] {
+            let refused = parse(args(line)).unwrap_err().to_string();
+            assert!(refused.contains("takes no value"), "{line:?}: {refused}");
         }
     }
 
