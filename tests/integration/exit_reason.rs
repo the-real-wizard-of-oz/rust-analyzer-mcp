@@ -64,3 +64,40 @@ fn a_rust_analyzer_that_cannot_even_start_is_reported_with_its_last_words() {
         "symbols answered: {error}"
     );
 }
+
+/// A panic prints its message first and a backtrace of dozens of frames after
+/// it, so the last lines alone are frames and say nothing about the cause.
+#[test]
+fn a_panic_is_reported_with_its_message_however_long_the_backtrace_after_it() {
+    let (dir, _lib) = scratch_crate();
+    let mut stderr =
+        String::from("thread 'main' panicked at crates/hir/src/lib.rs:1:1:\nindex out of bounds\n");
+    stderr.push_str("stack backtrace:\n");
+    for frame in 0..60 {
+        stderr.push_str(&format!("  {frame}: rust_analyzer::frame_{frame}\n"));
+    }
+    let mut server = DirectServer::spawn_scripted(
+        dir.path(),
+        json!({
+            "quiescent_after_ms": 0,
+            "responses": { "textDocument/hover": [{ "die": { "stderr": stderr, "code": 101 } }] }
+        }),
+        &[],
+    );
+
+    let error = server.tool_error(
+        "rust_analyzer_hover",
+        json!({ "file_path": "src/lib.rs", "line": 0, "character": 7 }),
+    );
+
+    assert!(
+        error.contains("panicked at crates/hir/src/lib.rs:1:1"),
+        "hover answered: {error}"
+    );
+    assert!(
+        error.contains("index out of bounds"),
+        "hover answered: {error}"
+    );
+    // The end of what it wrote is still there.
+    assert!(error.contains("frame_59"), "hover answered: {error}");
+}

@@ -16,19 +16,59 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    config::{PROCESS_MONITOR_INTERVAL_MILLIS, QUIESCENT_TOKEN, STDERR_TAIL_LINES},
+    config::{
+        PROCESS_MONITOR_INTERVAL_MILLIS, QUIESCENT_TOKEN, STDERR_DRAIN_LIMIT_MILLIS,
+        STDERR_TAIL_LINES,
+    },
     lsp::error::LspError,
     protocol::lsp::LSPResponse,
 };
 
 pub type ResponseSender = oneshot::Sender<Result<Value, LspError>>;
-/// Per-token watch channels keyed by `$/progress` token. The bool payload is
-/// `true` when the work-done sequence has reported `end`. Stored as
-/// `watch::Sender` so late subscribers see the latest value (level-triggered).
+/// Watch channels for states of rust-analyzer a caller can wait on, by key. The
+/// only one kept is `QUIESCENT_TOKEN`, `true` while the workspace is loaded.
+/// Stored as `watch::Sender` so late subscribers see the latest value
+/// (level-triggered).
 pub type ProgressMap = Arc<parking_lot::Mutex<HashMap<String, watch::Sender<bool>>>>;
 pub type SharedStdin = Arc<Mutex<Option<BufWriter<ChildStdin>>>>;
-/// The last lines rust-analyzer wrote to stderr, oldest first.
-pub type StderrTail = Arc<parking_lot::Mutex<VecDeque<String>>>;
+/// What rust-analyzer wrote to stderr that can explain an exit.
+pub type StderrTail = Arc<parking_lot::Mutex<StderrMemory>>;
+
+/// The part of rust-analyzer's stderr that is kept.
+#[derive(Debug, Default)]
+pub struct StderrMemory {
+    /// The first panic reported: its `panicked at` line and the line after it,
+    /// which is the message. A backtrace of dozens of frames follows a panic,
+    /// so the last lines alone are frames and no longer say what went wrong.
+    panic: Vec<String>,
+    /// The last lines, oldest first.
+    tail: VecDeque<String>,
+}
+
+impl StderrMemory {
+    fn remember(&mut self, line: &str) {
+        let line: String = line.chars().take(STDERR_TAIL_LINE_CHARS).collect();
+        if self.panic.len() == 1 || (self.panic.is_empty() && line.contains("panicked at")) {
+            self.panic.push(line.clone());
+        }
+        if self.tail.len() == STDERR_TAIL_LINES {
+            self.tail.pop_front();
+        }
+        self.tail.push_back(line);
+    }
+
+    /// The panic, unless the last lines still show it, and the last lines.
+    fn panic_and_tail(&self) -> (Vec<String>, Vec<String>) {
+        let tail: Vec<String> = self.tail.iter().cloned().collect();
+        let shown = self.panic.first().is_none_or(|first| tail.contains(first));
+        let panic = if shown {
+            Vec::new()
+        } else {
+            self.panic.clone()
+        };
+        (panic, tail)
+    }
+}
 /// Set once rust-analyzer has exited: the `ProcessDied` error that says how.
 pub type ExitReport = Arc<parking_lot::Mutex<Option<LspError>>>;
 /// The cargo checks rust-analyzer reports, shared between the connection task
@@ -179,9 +219,14 @@ pub struct ServerRequestAnswers {
     pub settings: Arc<Value>,
 }
 
-/// Log rust-analyzer's stderr in the background and keep its last lines.
-pub fn spawn_stderr_reader(stderr: tokio::process::ChildStderr, stderr_tail: StderrTail) {
-    tokio::spawn(handle_stderr(stderr, stderr_tail));
+/// Log rust-analyzer's stderr in the background and keep what can explain an
+/// exit. The task ends at the end of the stream; the handle lets the process
+/// monitor wait for that before it reports an exit.
+pub fn spawn_stderr_reader(
+    stderr: tokio::process::ChildStderr,
+    stderr_tail: StderrTail,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(handle_stderr(stderr, stderr_tail))
 }
 
 pub fn start_handlers(
@@ -207,11 +252,7 @@ pub fn start_handlers(
 const STDERR_TAIL_LINE_CHARS: usize = 500;
 
 fn remember_stderr_line(tail: &StderrTail, line: &str) {
-    let mut tail = tail.lock();
-    if tail.len() == STDERR_TAIL_LINES {
-        tail.pop_front();
-    }
-    tail.push_back(line.chars().take(STDERR_TAIL_LINE_CHARS).collect());
+    tail.lock().remember(line);
 }
 
 async fn handle_stderr(stderr: tokio::process::ChildStderr, tail: StderrTail) {
@@ -421,7 +462,7 @@ async fn handle_notification(
             handle_publish_diagnostics(&json_value, diagnostics).await;
         }
         "$/progress" => {
-            handle_progress(&json_value, progress, flycheck);
+            handle_progress(&json_value, flycheck);
         }
         "experimental/serverStatus" => {
             handle_server_status(&json_value, progress, flycheck);
@@ -453,7 +494,9 @@ async fn handle_publish_diagnostics(
     debug!("Stored {} diagnostics for {}", diags.len(), uri);
 }
 
-fn handle_progress(json_value: &Value, progress: &ProgressMap, flycheck: &FlycheckProgress) {
+/// rust-analyzer's `$/progress` reports. Only its cargo checks are followed:
+/// whether the workspace is loaded comes from `experimental/serverStatus`.
+fn handle_progress(json_value: &Value, flycheck: &FlycheckProgress) {
     let Some(params) = json_value.get("params") else {
         return;
     };
@@ -478,28 +521,6 @@ fn handle_progress(json_value: &Value, progress: &ProgressMap, flycheck: &Flyche
             _ => {}
         }
     }
-
-    let mut map = progress.lock();
-    let sender = map.entry(token.clone()).or_insert_with(|| {
-        let (tx, _) = watch::channel(false);
-        tx
-    });
-
-    match kind {
-        "begin" | "report" => {
-            // Don't downgrade an already-completed token.
-            if !*sender.borrow() {
-                let _ = sender.send(false);
-            }
-        }
-        "end" => {
-            // `send_replace`, not `send`: `send` drops the value while nobody is
-            // subscribed, and a waiter arriving later would sit out its timeout.
-            sender.send_replace(true);
-            info!("Progress {} ended", token);
-        }
-        _ => {}
-    }
 }
 
 /// Watches the rust-analyzer subprocess. When the process exits — for any
@@ -512,6 +533,7 @@ pub fn spawn_process_monitor(
     process_died: Arc<AtomicBool>,
     pending: PendingRequests,
     stderr_tail: StderrTail,
+    stderr_reader: tokio::task::JoinHandle<()>,
     exit_report: ExitReport,
 ) {
     tokio::spawn(async move {
@@ -540,11 +562,17 @@ pub fn spawn_process_monitor(
             *guard = None;
             drop(guard);
 
-            // The stderr reader is a task of its own; give it a moment to
-            // take in what rust-analyzer wrote on its way out.
-            tokio::time::sleep(STDERR_DRAIN_GRACE).await;
-            let last_output: Vec<String> = stderr_tail.lock().iter().cloned().collect();
-            let report = LspError::process_died(status.as_deref(), &last_output);
+            // The stderr reader is a task of its own; what rust-analyzer wrote
+            // on its way out is in only once that task has reached the end.
+            let drain_limit = Duration::from_millis(STDERR_DRAIN_LIMIT_MILLIS);
+            if tokio::time::timeout(drain_limit, stderr_reader)
+                .await
+                .is_err()
+            {
+                debug!("rust-analyzer's stderr was still open {drain_limit:?} after its exit");
+            }
+            let (panic, last_output) = stderr_tail.lock().panic_and_tail();
+            let report = LspError::process_died(status.as_deref(), &panic, &last_output);
 
             // The report first: whoever sees `process_died` reads it next.
             *exit_report.lock() = Some(report.clone());
@@ -556,8 +584,6 @@ pub fn spawn_process_monitor(
         }
     });
 }
-
-const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(50);
 
 /// The answer to a request rust-analyzer made of us.
 ///
@@ -691,13 +717,11 @@ mod tests {
     }
 
     fn check_progress(token: &str, kind: &str, flycheck: &FlycheckProgress) {
-        let progress: ProgressMap = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         handle_progress(
             &json!({
                 "method": "$/progress",
                 "params": { "token": token, "value": { "kind": kind } }
             }),
-            &progress,
             flycheck,
         );
     }
@@ -769,16 +793,43 @@ mod tests {
 
     #[test]
     fn only_the_last_stderr_lines_are_kept_and_long_ones_are_cut() {
-        let tail: StderrTail = Arc::new(parking_lot::Mutex::new(VecDeque::new()));
+        let tail = StderrTail::default();
         for n in 0..STDERR_TAIL_LINES + 5 {
             remember_stderr_line(&tail, &format!("line {n}"));
         }
         remember_stderr_line(&tail, &"x".repeat(STDERR_TAIL_LINE_CHARS + 100));
 
-        let kept = tail.lock();
+        let (panic, kept) = tail.lock().panic_and_tail();
+        assert!(panic.is_empty());
         assert_eq!(kept.len(), STDERR_TAIL_LINES);
-        assert_eq!(kept.front().map(String::as_str), Some("line 6"));
-        assert_eq!(kept.back().map(String::len), Some(STDERR_TAIL_LINE_CHARS));
+        assert_eq!(kept.first().map(String::as_str), Some("line 6"));
+        assert_eq!(kept.last().map(String::len), Some(STDERR_TAIL_LINE_CHARS));
+    }
+
+    #[test]
+    fn a_panic_is_kept_apart_only_once_the_last_lines_no_longer_show_it() {
+        let tail = StderrTail::default();
+        remember_stderr_line(&tail, "thread 'main' panicked at lib.rs:1:1:");
+        remember_stderr_line(&tail, "index out of bounds");
+        remember_stderr_line(&tail, "stack backtrace:");
+        // Still among the last lines: reporting it twice would only add noise.
+        assert!(tail.lock().panic_and_tail().0.is_empty());
+
+        for frame in 0..STDERR_TAIL_LINES {
+            remember_stderr_line(&tail, &format!("{frame}: frame"));
+        }
+        // A second panic, of a thread that died of the first, is not the cause.
+        remember_stderr_line(&tail, "thread 'worker' panicked at pool.rs:9:9:");
+
+        let (panic, kept) = tail.lock().panic_and_tail();
+        assert_eq!(
+            panic,
+            [
+                "thread 'main' panicked at lib.rs:1:1:",
+                "index out of bounds"
+            ]
+        );
+        assert_eq!(kept.len(), STDERR_TAIL_LINES);
     }
 
     #[test]
@@ -795,26 +846,6 @@ mod tests {
         // A reload makes rust-analyzer busy again.
         handle_server_status(&status(false), &progress, &no_checks());
         assert_eq!(quiescent_state(&progress), Some(false));
-    }
-
-    #[test]
-    fn a_progress_end_nobody_waited_for_is_still_seen_by_a_later_waiter() {
-        let progress: ProgressMap = Arc::new(parking_lot::Mutex::new(HashMap::new()));
-        let note = |kind: &str| {
-            json!({
-                "method": "$/progress",
-                "params": { "token": "rustAnalyzer/cachePriming", "value": { "kind": kind } }
-            })
-        };
-
-        handle_progress(&note("begin"), &progress, &no_checks());
-        handle_progress(&note("end"), &progress, &no_checks());
-
-        let ended = progress
-            .lock()
-            .get("rustAnalyzer/cachePriming")
-            .map(|tx| *tx.borrow());
-        assert_eq!(ended, Some(true));
     }
 
     #[test]

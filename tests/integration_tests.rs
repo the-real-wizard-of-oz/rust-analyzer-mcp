@@ -13,6 +13,7 @@ mod integration {
     mod readiness;
     mod refusals;
     mod rename_file_operations;
+    mod request_limits;
     mod restart;
     mod resync;
     mod settings;

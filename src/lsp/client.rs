@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::{
-    collections::{hash_map::DefaultHasher, HashMap, HashSet, VecDeque},
+    collections::{hash_map::DefaultHasher, HashMap, HashSet},
     hash::{Hash, Hasher},
     path::PathBuf,
     process::Stdio,
@@ -19,7 +19,10 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    config::{request_timeout, PROCESS_MONITOR_INTERVAL_MILLIS, QUIESCENT_TOKEN, REQUEST_ATTEMPTS},
+    config::{
+        request_timeout, GRACEFUL_SHUTDOWN_TIMEOUT_SECS, PROCESS_MONITOR_INTERVAL_MILLIS,
+        QUIESCENT_TOKEN, REQUEST_ATTEMPTS, STDERR_DRAIN_LIMIT_MILLIS,
+    },
     lsp::{
         checks::FinishedChecks,
         connection::{
@@ -34,8 +37,10 @@ use crate::{
 };
 
 /// How long a failure that an exit would explain waits for the monitor task's
-/// verdict: one poll interval plus the time it gives stderr to drain.
-const EXIT_VERDICT_GRACE: Duration = Duration::from_millis(PROCESS_MONITOR_INTERVAL_MILLIS + 250);
+/// verdict: one poll interval, plus the longest it waits for stderr to drain,
+/// plus some room.
+const EXIT_VERDICT_GRACE: Duration =
+    Duration::from_millis(PROCESS_MONITOR_INTERVAL_MILLIS + STDERR_DRAIN_LIMIT_MILLIS + 250);
 
 tokio::task_local! {
     /// MCP request id (canonical key form) of the request handler that owns
@@ -120,7 +125,7 @@ impl RustAnalyzerClient {
             checks_asked: AtomicU64::new(0),
             check_turn: Mutex::new(FinishedChecks::default()),
             process_died: Arc::new(AtomicBool::new(false)),
-            stderr_tail: Arc::new(parking_lot::Mutex::new(VecDeque::new())),
+            stderr_tail: StderrTail::default(),
             exit_report: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
@@ -141,7 +146,7 @@ impl RustAnalyzerClient {
         self.exit_report
             .lock()
             .clone()
-            .unwrap_or_else(|| LspError::process_died(None, &[]))
+            .unwrap_or_else(|| LspError::process_died(None, &[], &[]))
     }
 
     /// Whether rust-analyzer turns out to have exited within `grace`. Used
@@ -230,7 +235,8 @@ impl RustAnalyzerClient {
 
         // Start connection handlers. The shared `stdin` lets the response loop
         // reply to server-initiated requests like `window/workDoneProgress/create`.
-        super::connection::spawn_stderr_reader(stderr, Arc::clone(&self.stderr_tail));
+        let stderr_reader =
+            super::connection::spawn_stderr_reader(stderr, Arc::clone(&self.stderr_tail));
         super::connection::start_handlers(
             stdout,
             super::connection::ServerRequestAnswers {
@@ -252,6 +258,7 @@ impl RustAnalyzerClient {
             Arc::clone(&self.process_died),
             Arc::clone(&self.pending_requests),
             Arc::clone(&self.stderr_tail),
+            stderr_reader,
             Arc::clone(&self.exit_report),
         );
 
@@ -288,7 +295,9 @@ impl RustAnalyzerClient {
     /// request sent then is answered from a partial index just like one sent
     /// during the first load.
     pub async fn wait_until_loaded(&self, timeout: Duration) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
+        // No deadline for a limit too long to put a date on, instead of the
+        // panic the plain addition ends in.
+        let deadline = std::time::Instant::now().checked_add(timeout);
         loop {
             if self.is_loaded() {
                 return true;
@@ -296,7 +305,9 @@ impl RustAnalyzerClient {
             if self.is_dead() {
                 return false;
             }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let remaining = deadline.map_or(Duration::MAX, |deadline| {
+                deadline.saturating_duration_since(std::time::Instant::now())
+            });
             if remaining.is_zero() {
                 return false;
             }
@@ -343,10 +354,30 @@ impl RustAnalyzerClient {
         method: &str,
         params: Option<Value>,
     ) -> Result<Value, LspError> {
+        self.send_request_within(method, params, request_timeout())
+            .await
+    }
+
+    /// As [`Self::send_request`], with `limit` in place of the request
+    /// timeout. The limit is on the request as its caller sees it, so the
+    /// attempts share it.
+    async fn send_request_within(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        limit: Duration,
+    ) -> Result<Value, LspError> {
+        let deadline = tokio::time::Instant::now() + limit;
         let mut attempt = 1;
         loop {
-            match self.send_request_once(method, params.clone()).await {
+            match self
+                .send_request_once(method, params.clone(), deadline)
+                .await
+            {
                 Err(LspError::ContentModified { .. }) if attempt < REQUEST_ATTEMPTS => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(LspError::Timeout(method.to_string()));
+                    }
                     info!(
                         "rust-analyzer abandoned {} (content modified), asking again ({}/{})",
                         method, attempt, REQUEST_ATTEMPTS
@@ -365,6 +396,7 @@ impl RustAnalyzerClient {
         &self,
         method: &str,
         params: Option<Value>,
+        deadline: tokio::time::Instant,
     ) -> Result<Value, LspError> {
         let id = self.request_id.fetch_add(1, Ordering::Relaxed);
 
@@ -418,12 +450,22 @@ impl RustAnalyzerClient {
             }
         }
 
-        // Wait for response with timeout.
-        match tokio::time::timeout(request_timeout(), rx).await {
+        // Wait for the response until the deadline.
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(LspError::Cancelled),
             Err(_) => {
                 self.pending_requests.take(id);
+                // Nobody waits for the answer any more; without this
+                // rust-analyzer works it out all the same, and the caller's
+                // next try is queued behind it.
+                let params = json!({ "id": id });
+                if let Err(e) = self
+                    .send_notification("$/cancelRequest", Some(params))
+                    .await
+                {
+                    debug!("Failed to send $/cancelRequest for {}: {}", id, e);
+                }
                 Err(LspError::Timeout(method.to_string()))
             }
         }
@@ -714,17 +756,23 @@ impl RustAnalyzerClient {
                 content_hash: hash_content(content),
             },
         );
-        drop(open_docs);
 
         // A save makes rust-analyzer run its cargo check for the document. Not
         // during a workspace load, though: rust-analyzer 1.97 and 1.98 exit on a
         // save for a freshly opened document then. The save is owed instead and
         // follows on the document's next use; the check rust-analyzer runs on
         // its own once loaded covers the document until then.
-        if self.is_loaded() {
-            self.send_did_save(uri).await?;
-        } else {
+        //
+        // Noted while the document's entry is still locked: a close that got
+        // in between would leave a save owed to a document that is not open.
+        let loaded = self.is_loaded();
+        if !loaded {
             self.held_back_saves.lock().insert(uri.to_string());
+        }
+        drop(open_docs);
+
+        if loaded {
+            self.send_did_save(uri).await?;
         }
 
         Ok(())
@@ -834,11 +882,19 @@ impl RustAnalyzerClient {
     /// URI was not open. Used after a file move so rust-analyzer drops its
     /// stale view of the old path.
     pub async fn close_document(&self, uri: &str) -> Result<()> {
-        let removed = self.open_documents.lock().await.remove(uri).is_some();
+        // The owed save goes with the entry, under the same lock: taken off
+        // afterwards, it could be the one of a document opened again since.
+        let removed = {
+            let mut open_docs = self.open_documents.lock().await;
+            let removed = open_docs.remove(uri).is_some();
+            if removed {
+                self.held_back_saves.lock().remove(uri);
+            }
+            removed
+        };
         if !removed {
             return Ok(());
         }
-        self.held_back_saves.lock().remove(uri);
         self.diagnostics.lock().await.remove(uri);
         let params = json!({
             "textDocument": { "uri": uri }
@@ -850,7 +906,10 @@ impl RustAnalyzerClient {
 
     pub async fn shutdown(&self) -> Result<()> {
         if self.initialized.swap(false, Ordering::AcqRel) {
-            if let Err(e) = self.send_request("shutdown", None).await {
+            // Its own short limit: the caller holds the workspace locked for
+            // as long as this takes, and the process is killed below anyway.
+            let limit = Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECS);
+            if let Err(e) = self.send_request_within("shutdown", None, limit).await {
                 debug!(
                     "LSP shutdown request failed (process may already be gone): {}",
                     e
@@ -976,7 +1035,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_wait_ends_as_soon_as_the_workspace_is_loaded() {
-        let client = Arc::new(RustAnalyzerClient::new(PathBuf::from("."), Arc::new(Value::Null)));
+        let client = Arc::new(RustAnalyzerClient::new(
+            PathBuf::from("."),
+            Arc::new(Value::Null),
+        ));
         let reporter = Arc::clone(&client);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -990,11 +1052,30 @@ mod tests {
 
     #[tokio::test]
     async fn the_wait_ends_when_rust_analyzer_exits_while_loading() {
-        let client = RustAnalyzerClient::new(PathBuf::from("."), Arc::new(Value::Null));
-        client.process_died.store(true, Ordering::Release);
+        let client = Arc::new(RustAnalyzerClient::new(
+            PathBuf::from("."),
+            Arc::new(Value::Null),
+        ));
+        let monitor = Arc::clone(&client);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            monitor.process_died.store(true, Ordering::Release);
+        });
 
         let started = std::time::Instant::now();
         assert!(!client.wait_until_loaded(Duration::from_secs(30)).await);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_limit_too_long_to_put_a_date_on_is_a_wait_without_one() {
+        let client = RustAnalyzerClient::new(PathBuf::from("."), Arc::new(Value::Null));
+        report_quiescent(&client, true);
+        assert!(client.wait_until_loaded(Duration::MAX).await);
+
+        // Still ended by what ends any wait.
+        report_quiescent(&client, false);
+        client.process_died.store(true, Ordering::Release);
+        assert!(!client.wait_until_loaded(Duration::MAX).await);
     }
 }

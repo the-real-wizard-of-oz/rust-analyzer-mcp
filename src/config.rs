@@ -44,13 +44,20 @@ pub const FLYCHECK_RESTART_GRACE_MILLIS: u64 = 500;
 /// `experimental/serverStatus` `quiescent` flag is tracked.
 pub const QUIESCENT_TOKEN: &str = "rust-analyzer-mcp/quiescent";
 
+/// The longest wait a limit read from the environment can stand for. Whoever
+/// turns a limit into a deadline adds it to the clock, and that addition
+/// overflows for a value no wait could be meant to last.
+pub const MAX_WAIT_SECS: u64 = 7 * 24 * 60 * 60;
+
 /// Parse a whole number of seconds from an environment value, falling back to
-/// `default` when it is unset, not a number, or below `min`.
+/// `default` when it is unset, not a number, or below `min`, and capping it at
+/// [`MAX_WAIT_SECS`].
 pub fn parse_secs(raw: Option<&str>, default: u64, min: u64) -> Duration {
     let secs = raw
         .and_then(|s| s.trim().parse::<u64>().ok())
         .filter(|n| *n >= min)
-        .unwrap_or(default);
+        .unwrap_or(default)
+        .min(MAX_WAIT_SECS);
     Duration::from_secs(secs)
 }
 
@@ -73,8 +80,18 @@ pub fn workspace_load_wait() -> Duration {
     )
 }
 
+/// How long a rust-analyzer that is being shut down gets to answer the
+/// `shutdown` request. It is killed afterwards either way, and the workspace
+/// it served stays locked until then.
+pub const GRACEFUL_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
+
 /// How many of rust-analyzer's last stderr lines are kept to explain an exit.
 pub const STDERR_TAIL_LINES: usize = 20;
+
+/// How long the report on an exit waits for the end of rust-analyzer's stderr,
+/// so that what it wrote on its way out is in it. A limit, because a process
+/// rust-analyzer started can keep the pipe open after it.
+pub const STDERR_DRAIN_LIMIT_MILLIS: u64 = 500;
 
 /// How often the process monitor task checks whether rust-analyzer is still alive.
 pub const PROCESS_MONITOR_INTERVAL_MILLIS: u64 = 500;
@@ -101,6 +118,14 @@ mod tests {
         assert_eq!(parse_secs(Some("soon"), 120, 1), Duration::from_secs(120));
         assert_eq!(parse_secs(Some("-3"), 120, 1), Duration::from_secs(120));
         assert_eq!(parse_secs(Some("0"), 120, 1), Duration::from_secs(120));
+    }
+
+    #[test]
+    fn parse_secs_caps_a_value_no_wait_could_be_meant_to_last() {
+        let capped = parse_secs(Some(&u64::MAX.to_string()), 120, 1);
+        assert_eq!(capped, Duration::from_secs(MAX_WAIT_SECS));
+        // A deadline that far off can still be worked out.
+        assert!(std::time::Instant::now().checked_add(capped).is_some());
     }
 
     #[test]

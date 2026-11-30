@@ -15,6 +15,8 @@ beyond that comes from the JSON in $FAKE_RA_SCENARIO:
                                         {"error": {"code": n, "message": "..."}}
                                         {"hang": true}          never answer
                                         {"die": {"stderr": "...", "code": n}}
+                                      A result or an error can carry
+                                      "after_ms": n to be sent that much later.
   checks              {"runs": [run, ...], "uri": "file://..."} | absent
                                       what a request for a cargo check
                                       (`rust-analyzer/runFlycheck`) sets off;
@@ -160,6 +162,10 @@ while True:
     if step.get("hang"):
         continue
     if "error" in step:
-        send({"jsonrpc": "2.0", "id": message["id"], "error": step["error"]})
+        answer = {"jsonrpc": "2.0", "id": message["id"], "error": step["error"]}
     else:
-        send({"jsonrpc": "2.0", "id": message["id"], "result": step.get("result")})
+        answer = {"jsonrpc": "2.0", "id": message["id"], "result": step.get("result")}
+    if step.get("after_ms"):
+        threading.Timer(step["after_ms"] / 1000.0, send, args=(answer,)).start()
+    else:
+        send(answer)

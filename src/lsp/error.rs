@@ -39,18 +39,25 @@ pub enum LspError {
 
 impl LspError {
     /// The error for a rust-analyzer that is gone, carrying the only account
-    /// there is of why: its exit status and the last lines it wrote to stderr.
-    pub fn process_died(status: Option<&str>, last_output: &[String]) -> Self {
+    /// there is of why: its exit status, the panic it reported if that is no
+    /// longer among its last lines, and the last lines it wrote to stderr.
+    pub fn process_died(status: Option<&str>, panic: &[String], last_output: &[String]) -> Self {
         let mut detail = String::new();
         if let Some(status) = status {
             detail.push_str(&format!(" ({status})"));
         }
+        let indented = |lines: &[String]| -> String {
+            lines.iter().map(|line| format!("\n  {line}")).collect()
+        };
+        if !panic.is_empty() {
+            detail.push_str(". It panicked:");
+            detail.push_str(&indented(panic));
+        }
         if !last_output.is_empty() {
-            detail.push_str(". Its last output:");
-            for line in last_output {
-                detail.push_str("\n  ");
-                detail.push_str(line);
-            }
+            // After the panic's lines a new line, not a new sentence.
+            detail.push_str(if panic.is_empty() { ". " } else { "\n" });
+            detail.push_str("Its last output:");
+            detail.push_str(&indented(last_output));
         }
         LspError::ProcessDied { detail }
     }
@@ -133,6 +140,7 @@ mod tests {
     fn a_dead_rust_analyzer_is_reported_with_its_status_and_last_output() {
         let died = LspError::process_died(
             Some("exit status: 101"),
+            &[],
             &[
                 "thread 'main' panicked".to_string(),
                 "index out of bounds".to_string(),
@@ -145,8 +153,25 @@ mod tests {
         );
 
         assert_eq!(
-            LspError::process_died(None, &[]).to_string(),
+            LspError::process_died(None, &[], &[]).to_string(),
             "rust-analyzer process exited"
+        );
+    }
+
+    #[test]
+    fn a_panic_that_scrolled_out_of_the_last_output_is_reported_ahead_of_it() {
+        let died = LspError::process_died(
+            Some("exit status: 101"),
+            &[
+                "thread 'main' panicked at lib.rs:1:1:".to_string(),
+                "oops".to_string(),
+            ],
+            &["  59: frame".to_string()],
+        );
+        assert_eq!(
+            died.to_string(),
+            "rust-analyzer process exited (exit status: 101). It panicked:\n  \
+             thread 'main' panicked at lib.rs:1:1:\n  oops\nIts last output:\n    59: frame"
         );
     }
 
