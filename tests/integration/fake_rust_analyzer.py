@@ -15,6 +15,23 @@ beyond that comes from the JSON in $FAKE_RA_SCENARIO:
                                         {"error": {"code": n, "message": "..."}}
                                         {"hang": true}          never answer
                                         {"die": {"stderr": "...", "code": n}}
+  checks              {"runs": [run, ...], "uri": "file://..."} | absent
+                                      what a request for a cargo check
+                                      (`rust-analyzer/runFlycheck`) sets off;
+                                      absent means no check is ever reported.
+                                      Each run is reported as one check:
+                                        {"begin_after_ms": n,   pause, then begin
+                                         "end_after_ms": n | null,
+                                                                pause, then end;
+                                                                null: never ends
+                                         "publish": [diagnostic, ...]}
+                                                                published just
+                                                                before the end
+                                      Several runs play one after the other, the
+                                      way a cancelled check is followed by the
+                                      one it made way for. Diagnostics are
+                                      published for the document the request
+                                      names, or for "uri" when it names none.
 
 Requests without a scripted step are answered with `null` (`initialize` with
 empty capabilities). Every message
@@ -24,6 +41,7 @@ import json
 import os
 import sys
 import threading
+import time
 
 scenario = json.loads(os.environ.get("FAKE_RA_SCENARIO", "{}"))
 log_path = os.environ.get("FAKE_RA_LOG")
@@ -51,6 +69,40 @@ def send_status(quiescent):
         "method": "experimental/serverStatus",
         "params": {"health": "ok", "quiescent": quiescent, "message": None},
     })
+
+
+def check_progress(kind):
+    log({"sent": "flycheck", "kind": kind})
+    value = {"kind": kind}
+    if kind == "begin":
+        value["title"] = "cargo check"
+    send({
+        "jsonrpc": "2.0",
+        "method": "$/progress",
+        "params": {"token": "rust-analyzer/flycheck/0", "value": value},
+    })
+
+
+check_lock = threading.Lock()
+
+
+def run_checks(uri):
+    checks = scenario["checks"]
+    uri = uri or checks.get("uri")
+    with check_lock:
+        for run in checks.get("runs", []):
+            time.sleep(run.get("begin_after_ms", 0) / 1000.0)
+            check_progress("begin")
+            if run.get("end_after_ms") is None:
+                return
+            time.sleep(run["end_after_ms"] / 1000.0)
+            if "publish" in run and uri:
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/publishDiagnostics",
+                    "params": {"uri": uri, "diagnostics": run["publish"]},
+                })
+            check_progress("end")
 
 
 def read_message():
@@ -89,6 +141,9 @@ while True:
             delay = scenario.get("quiescent_after_ms")
             if delay is not None:
                 threading.Timer(delay / 1000.0, send_status, args=(True,)).start()
+        elif method == "rust-analyzer/runFlycheck" and "checks" in scenario:
+            document = (message.get("params") or {}).get("textDocument") or {}
+            threading.Thread(target=run_checks, args=(document.get("uri"),), daemon=True).start()
         elif method == "exit":
             break
         continue

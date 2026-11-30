@@ -14,16 +14,17 @@ use std::{
 use tokio::{
     io::{AsyncWriteExt, BufWriter},
     process::{Child, Command},
-    sync::{oneshot, Mutex, Notify},
+    sync::{oneshot, Mutex},
 };
 use tracing::{debug, info, warn};
 
 use crate::{
     config::{request_timeout, PROCESS_MONITOR_INTERVAL_MILLIS, QUIESCENT_TOKEN, REQUEST_ATTEMPTS},
     lsp::{
+        checks::FinishedChecks,
         connection::{
-            ExitReport, PendingEntry, PendingRequests, PendingTracker, ProgressMap, SharedStdin,
-            StderrTail,
+            ExitReport, Flycheck, FlycheckProgress, PendingEntry, PendingRequests, PendingTracker,
+            ProgressMap, SharedStdin, StderrTail,
         },
         error::LspError,
     },
@@ -69,16 +70,25 @@ pub struct RustAnalyzerClient {
     pub(super) initialized: AtomicBool,
     pub(super) open_documents: Mutex<HashMap<String, OpenDocState>>,
     pub(super) diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
-    /// Pulsed by the connection task whenever rust-analyzer publishes new
-    /// diagnostics. Lets `wait_for_diagnostics_change` block until something
-    /// arrives instead of busy-polling the diagnostics map.
-    pub(super) diagnostics_changed: Arc<Notify>,
     pub(super) progress: ProgressMap,
     /// Documents opened while rust-analyzer was still loading the workspace,
     /// whose `didSave` is owed: rust-analyzer 1.97 and 1.98 exit on a save
     /// that arrives during the load. Sent on the document's next use once the
     /// load is over.
     pub(super) held_back_saves: parking_lot::Mutex<HashSet<String>>,
+    /// The cargo checks rust-analyzer reports, fed by the connection task.
+    pub(super) flycheck: FlycheckProgress,
+    /// Set when a check was asked for and rust-analyzer has never reported
+    /// one: a version too old to report them. Spares every later diagnostics
+    /// call the wait for a check to start.
+    pub(super) gave_up_on_checks: AtomicBool,
+    /// Numbers the cargo checks asked for on behalf of a diagnostics call.
+    pub(super) checks_asked: AtomicU64,
+    /// Held by the one caller that is asking for a cargo check and waiting for
+    /// it: a second request would end the first caller's check to start its
+    /// own. Holds what the checks that ran to their end covered, so a caller
+    /// that waited its turn can tell whether one of them saw its code.
+    pub(super) check_turn: Mutex<FinishedChecks>,
     /// Set by the monitor task when rust-analyzer's process has exited. The MCP
     /// server polls this to decide whether to restart the client.
     pub(super) process_died: Arc<AtomicBool>,
@@ -103,9 +113,12 @@ impl RustAnalyzerClient {
             initialized: AtomicBool::new(false),
             open_documents: Mutex::new(HashMap::new()),
             diagnostics: Arc::new(Mutex::new(HashMap::new())),
-            diagnostics_changed: Arc::new(Notify::new()),
             progress: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             held_back_saves: parking_lot::Mutex::new(HashSet::new()),
+            flycheck: Arc::new(tokio::sync::watch::channel(Flycheck::default()).0),
+            gave_up_on_checks: AtomicBool::new(false),
+            checks_asked: AtomicU64::new(0),
+            check_turn: Mutex::new(FinishedChecks::default()),
             process_died: Arc::new(AtomicBool::new(false)),
             stderr_tail: Arc::new(parking_lot::Mutex::new(VecDeque::new())),
             exit_report: Arc::new(parking_lot::Mutex::new(None)),
@@ -226,8 +239,8 @@ impl RustAnalyzerClient {
             },
             Arc::clone(&self.pending_requests),
             Arc::clone(&self.diagnostics),
-            Arc::clone(&self.diagnostics_changed),
             Arc::clone(&self.progress),
+            Arc::clone(&self.flycheck),
         );
 
         *self.process.lock().await = Some(child);
@@ -594,18 +607,6 @@ impl RustAnalyzerClient {
         .is_ok()
     }
 
-    /// Block until rust-analyzer publishes a `textDocument/publishDiagnostics`
-    /// for *any* URI, or `timeout` elapses. Returns whether there was a
-    /// publish. Call repeatedly in a loop and re-check the
-    /// diagnostics map for the URI you actually care about — `Notify` pulses
-    /// don't carry payload, so multiple URIs share the same wake-up.
-    pub async fn wait_for_diagnostics_change(&self, timeout: Duration) -> bool {
-        // Subscribe BEFORE the await so we don't miss a pulse that arrives
-        // between the caller's last map-check and our `notified()` call.
-        let notified = self.diagnostics_changed.notified();
-        tokio::time::timeout(timeout, notified).await.is_ok()
-    }
-
     pub async fn is_open(&self, uri: &str) -> bool {
         self.open_documents.lock().await.contains_key(uri)
     }
@@ -730,6 +731,10 @@ impl RustAnalyzerClient {
     }
 
     async fn send_did_save(&self, uri: &str) -> Result<()> {
+        // A save makes rust-analyzer restart its cargo check; whoever is
+        // waiting for a check has to know that one may be about to begin.
+        self.flycheck
+            .send_modify(|flycheck| flycheck.stir(tokio::time::Instant::now()));
         let params = json!({ "textDocument": { "uri": uri } });
         self.send_notification("textDocument/didSave", Some(params))
             .await
@@ -951,6 +956,7 @@ mod tests {
                 "params": { "health": "ok", "quiescent": quiescent }
             }),
             &client.progress,
+            &client.flycheck,
         );
     }
 

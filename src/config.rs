@@ -23,6 +23,23 @@ pub const WORKSPACE_LOAD_WAIT_ENV: &str = "RUST_ANALYZER_MCP_WORKSPACE_LOAD_WAIT
 /// abandoning it because the code changed while it was working on it.
 pub const REQUEST_ATTEMPTS: u32 = 3;
 
+/// How long to wait for a cargo check to start after asking rust-analyzer for
+/// one. Long enough to cover a running check being cancelled to make way for
+/// the one asked for, which means waiting for a cargo process to go away.
+pub const FLYCHECK_START_TIMEOUT_SECS: u64 = 2;
+
+/// How many times to ask for a cargo check that never starts. rust-analyzer
+/// works out which checks to restart on a task it abandons whenever its
+/// analysis is superseded — by the very change being asked about, among other
+/// things — so a request can go nowhere through no fault of its own.
+pub const FLYCHECK_REQUEST_ATTEMPTS: usize = 5;
+
+/// How long after its last reason to start a cargo check an idle rust-analyzer
+/// is taken to have none left to start. rust-analyzer answers a save or a check
+/// request by ending the running check and beginning another a moment later;
+/// seen from outside, that pause is indistinguishable from a finished check.
+pub const FLYCHECK_RESTART_GRACE_MILLIS: u64 = 500;
+
 /// Key in the progress map under which rust-analyzer's
 /// `experimental/serverStatus` `quiescent` flag is tracked.
 pub const QUIESCENT_TOKEN: &str = "rust-analyzer-mcp/quiescent";

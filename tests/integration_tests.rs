@@ -6,6 +6,7 @@ mod integration {
     mod document_symbols;
     mod edit_positions;
     mod exit_reason;
+    mod fresh_diagnostics;
     mod handshake;
     mod ipc_retry;
     mod mcp_server_test;

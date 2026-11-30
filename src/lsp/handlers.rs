@@ -146,9 +146,15 @@ impl RustAnalyzerClient {
         }
     }
 
+    /// What is known about every file there is something to say about.
+    ///
+    /// rust-analyzer does not offer `workspace/diagnostic`, so in practice
+    /// this is put together here: what a cargo check published about any file,
+    /// opened or not, and for the open documents rust-analyzer's own analysis
+    /// asked for afresh. It reports what there is; whether a check has seen
+    /// the code as it is now is the caller's business, see
+    /// [`Self::fresh_workspace_diagnostics`].
     pub async fn workspace_diagnostics(&self) -> Result<Value> {
-        // Try workspace/diagnostic if rust-analyzer offers it, otherwise collect
-        // from all open documents.
         let params = json!({
             "identifier": "rust-analyzer",
             "previousResultId": null
@@ -160,24 +166,34 @@ impl RustAnalyzerClient {
         {
             Ok(response) => Ok(response),
             // Only a rust-analyzer that does not offer the request gets the
-            // fallback. A request that timed out, was refused, or died with
-            // rust-analyzer says nothing about the workspace, and the
-            // fallback's report — empty, or whatever was published earlier —
-            // would read as "no errors".
+            // report put together here. A request that timed out, was
+            // refused, or died with rust-analyzer says nothing about the
+            // workspace, and a report made without it would read as "no
+            // errors".
             Err(e) if !e.is_no_result() => Err(anyhow::Error::new(e)),
             Err(_) => {
-                // Fallback: return diagnostics for all open documents.
-                let mut all_diagnostics = json!({});
                 let open_uris: Vec<String> =
                     self.open_documents.lock().await.keys().cloned().collect();
 
-                for doc_uri in &open_uris {
-                    if let Ok(diag) = self.diagnostics(doc_uri).await {
-                        all_diagnostics[doc_uri] = diag;
+                // A document that cannot be asked about fails the report: left
+                // out, it would look like a document with nothing wrong.
+                let of_open_documents = futures::future::try_join_all(
+                    open_uris.iter().map(|uri| self.current_diagnostics(uri)),
+                )
+                .await?;
+
+                let mut all_diagnostics = serde_json::Map::new();
+                for (uri, diagnostics) in open_uris.into_iter().zip(of_open_documents) {
+                    all_diagnostics.insert(uri, diagnostics);
+                }
+                // A cargo check reports on files nobody opened, too.
+                for (uri, diagnostics) in self.diagnostics.lock().await.iter() {
+                    if !all_diagnostics.contains_key(uri) {
+                        all_diagnostics.insert(uri.clone(), json!(diagnostics));
                     }
                 }
 
-                Ok(all_diagnostics)
+                Ok(Value::Object(all_diagnostics))
             }
         }
     }

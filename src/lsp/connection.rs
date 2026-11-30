@@ -10,7 +10,8 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter},
     process::{Child, ChildStdin},
-    sync::{oneshot, watch, Mutex, Notify},
+    sync::{oneshot, watch, Mutex},
+    time::Instant,
 };
 use tracing::{debug, error, info, warn};
 
@@ -30,6 +31,72 @@ pub type SharedStdin = Arc<Mutex<Option<BufWriter<ChildStdin>>>>;
 pub type StderrTail = Arc<parking_lot::Mutex<VecDeque<String>>>;
 /// Set once rust-analyzer has exited: the `ProcessDied` error that says how.
 pub type ExitReport = Arc<parking_lot::Mutex<Option<LspError>>>;
+/// The cargo checks rust-analyzer reports, shared between the connection task
+/// that hears of them and the callers that wait for one.
+pub type FlycheckProgress = Arc<watch::Sender<Flycheck>>;
+
+/// The progress token prefix rust-analyzer reports its cargo checks under; one
+/// token per workspace it checks.
+const FLYCHECK_TOKEN: &str = "rust-analyzer/flycheck/";
+
+/// What rust-analyzer has reported about its cargo checks, and when it was
+/// last given a reason to start one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Flycheck {
+    /// The checks in flight, by the progress token each reports under.
+    running: HashSet<String>,
+    /// How many checks have begun, counted so that a check started after some
+    /// point in time can be told from one that was already running.
+    started: u64,
+    /// When rust-analyzer was last given a reason to start a check: a save or
+    /// a check request of ours, or the end of a workspace load.
+    last_stir: Option<Instant>,
+}
+
+impl Flycheck {
+    /// Records a check beginning under `token`.
+    pub fn begin(&mut self, token: &str) {
+        self.running.insert(token.to_string());
+        self.started += 1;
+    }
+
+    /// Records the check under `token` ending, whether it ran out or was
+    /// cancelled to make way for another.
+    pub fn end(&mut self, token: &str) {
+        self.running.remove(token);
+    }
+
+    /// Records that rust-analyzer was just given a reason to start a check.
+    pub fn stir(&mut self, now: Instant) {
+        self.last_stir = Some(now);
+    }
+
+    /// Whether a check has begun since `earlier`.
+    pub fn started_since(&self, earlier: &Self) -> bool {
+        self.started > earlier.started
+    }
+
+    /// Whether a check begun since `earlier` has ended, with none still going.
+    ///
+    /// Not yet proof that the check ran to completion: rust-analyzer answers a
+    /// new reason to check by ending the running check and beginning another
+    /// a moment later, and in between this holds too. See [`Self::quiet_from`].
+    pub fn caught_up_with(&self, earlier: &Self) -> bool {
+        self.started > earlier.started && self.running.is_empty()
+    }
+
+    /// From when on an idle rust-analyzer can be taken to have nothing left to
+    /// start: `grace` after it was last given a reason to check. `None` when
+    /// it never was.
+    pub fn quiet_from(&self, grace: Duration) -> Option<Instant> {
+        self.last_stir.map(|at| at + grace)
+    }
+
+    /// Whether rust-analyzer has yet to report a single check.
+    pub fn never_ran_one(&self) -> bool {
+        self.started == 0
+    }
+}
 
 pub struct PendingEntry {
     pub method: String,
@@ -122,8 +189,8 @@ pub fn start_handlers(
     answers: ServerRequestAnswers,
     pending_requests: PendingRequests,
     diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
-    diagnostics_changed: Arc<Notify>,
     progress: ProgressMap,
+    flycheck: FlycheckProgress,
 ) {
     // Start response handler task.
     tokio::spawn(handle_stdout(
@@ -131,8 +198,8 @@ pub fn start_handlers(
         answers,
         pending_requests,
         diagnostics,
-        diagnostics_changed,
         progress,
+        flycheck,
     ));
 }
 
@@ -180,8 +247,8 @@ async fn handle_stdout(
     answers: ServerRequestAnswers,
     pending: PendingRequests,
     diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
-    diagnostics_changed: Arc<Notify>,
     progress: ProgressMap,
+    flycheck: FlycheckProgress,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut buffer = String::new();
@@ -227,8 +294,8 @@ async fn handle_stdout(
             &answers,
             &pending,
             &diagnostics,
-            &diagnostics_changed,
             &progress,
+            &flycheck,
         )
         .await;
     }
@@ -245,8 +312,8 @@ async fn handle_lsp_message(
     answers: &ServerRequestAnswers,
     pending: &PendingRequests,
     diagnostics: &Arc<Mutex<HashMap<String, Vec<Value>>>>,
-    diagnostics_changed: &Arc<Notify>,
     progress: &ProgressMap,
+    flycheck: &FlycheckProgress,
 ) {
     let Ok(json_value) = serde_json::from_slice::<Value>(json_buffer) else {
         error!(
@@ -261,7 +328,7 @@ async fn handle_lsp_message(
 
     // Notification (method, no id).
     if has_method && !has_id {
-        handle_notification(json_value, diagnostics, diagnostics_changed, progress).await;
+        handle_notification(json_value, diagnostics, progress, flycheck).await;
         return;
     }
 
@@ -306,7 +373,11 @@ async fn handle_lsp_message(
 /// Record rust-analyzer's `quiescent` flag under [`QUIESCENT_TOKEN`], so a start
 /// can wait until the workspace is loaded. `send_replace` stores the value even
 /// while nobody is subscribed, which a plain `send` would not.
-pub(super) fn handle_server_status(json_value: &Value, progress: &ProgressMap) {
+pub(super) fn handle_server_status(
+    json_value: &Value,
+    progress: &ProgressMap,
+    flycheck: &FlycheckProgress,
+) {
     let Some(quiescent) = json_value
         .pointer("/params/quiescent")
         .and_then(Value::as_bool)
@@ -321,14 +392,23 @@ pub(super) fn handle_server_status(json_value: &Value, progress: &ProgressMap) {
         let (tx, _) = watch::channel(false);
         tx
     });
-    sender.send_replace(quiescent);
+    let was_quiescent = sender.send_replace(quiescent);
+    drop(map);
+
+    // rust-analyzer starts a cargo check of its own right after a load. A
+    // caller that asks for one at that moment must not take the end of this
+    // one, cancelled to make way for its own, for the end of the check it
+    // asked for.
+    if quiescent && !was_quiescent {
+        flycheck.send_modify(|flycheck| flycheck.stir(Instant::now()));
+    }
 }
 
 async fn handle_notification(
     json_value: Value,
     diagnostics: &Arc<Mutex<HashMap<String, Vec<Value>>>>,
-    diagnostics_changed: &Arc<Notify>,
     progress: &ProgressMap,
+    flycheck: &FlycheckProgress,
 ) {
     let Some(method) = json_value.get("method").and_then(|m| m.as_str()) else {
         return;
@@ -338,13 +418,13 @@ async fn handle_notification(
 
     match method {
         "textDocument/publishDiagnostics" => {
-            handle_publish_diagnostics(&json_value, diagnostics, diagnostics_changed).await;
+            handle_publish_diagnostics(&json_value, diagnostics).await;
         }
         "$/progress" => {
-            handle_progress(&json_value, progress);
+            handle_progress(&json_value, progress, flycheck);
         }
         "experimental/serverStatus" => {
-            handle_server_status(&json_value, progress);
+            handle_server_status(&json_value, progress, flycheck);
         }
         _ => {}
     }
@@ -353,7 +433,6 @@ async fn handle_notification(
 async fn handle_publish_diagnostics(
     json_value: &Value,
     diagnostics: &Arc<Mutex<HashMap<String, Vec<Value>>>>,
-    diagnostics_changed: &Arc<Notify>,
 ) {
     let Some(params) = json_value.get("params") else {
         return;
@@ -372,12 +451,9 @@ async fn handle_publish_diagnostics(
     drop(diag_lock);
 
     debug!("Stored {} diagnostics for {}", diags.len(), uri);
-    // Wake every task currently awaiting `client.wait_for_diagnostics_change()`
-    // so it can re-check its URI against the freshly populated map.
-    diagnostics_changed.notify_waiters();
 }
 
-fn handle_progress(json_value: &Value, progress: &ProgressMap) {
+fn handle_progress(json_value: &Value, progress: &ProgressMap, flycheck: &FlycheckProgress) {
     let Some(params) = json_value.get("params") else {
         return;
     };
@@ -394,6 +470,14 @@ fn handle_progress(json_value: &Value, progress: &ProgressMap) {
     };
 
     debug!("Progress {} kind={}", token, kind);
+
+    if token.starts_with(FLYCHECK_TOKEN) {
+        match kind {
+            "begin" => flycheck.send_modify(|flycheck| flycheck.begin(&token)),
+            "end" => flycheck.send_modify(|flycheck| flycheck.end(&token)),
+            _ => {}
+        }
+    }
 
     let mut map = progress.lock();
     let sender = map.entry(token.clone()).or_insert_with(|| {
@@ -602,6 +686,87 @@ mod tests {
         progress.lock().get(QUIESCENT_TOKEN).map(|tx| *tx.borrow())
     }
 
+    fn no_checks() -> FlycheckProgress {
+        Arc::new(watch::channel(Flycheck::default()).0)
+    }
+
+    fn check_progress(token: &str, kind: &str, flycheck: &FlycheckProgress) {
+        let progress: ProgressMap = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        handle_progress(
+            &json!({
+                "method": "$/progress",
+                "params": { "token": token, "value": { "kind": kind } }
+            }),
+            &progress,
+            flycheck,
+        );
+    }
+
+    #[test]
+    fn a_check_counts_once_every_check_begun_since_has_ended() {
+        let flycheck = no_checks();
+        let idle = flycheck.borrow().clone();
+        assert!(idle.never_ran_one());
+
+        check_progress("rust-analyzer/flycheck/0", "begin", &flycheck);
+        assert!(flycheck.borrow().started_since(&idle));
+        assert!(!flycheck.borrow().caught_up_with(&idle));
+        assert!(!flycheck.borrow().never_ran_one());
+
+        // One check per workspace: all of them have to be over.
+        check_progress("rust-analyzer/flycheck/1", "begin", &flycheck);
+        check_progress("rust-analyzer/flycheck/0", "end", &flycheck);
+        assert!(!flycheck.borrow().caught_up_with(&idle));
+
+        check_progress("rust-analyzer/flycheck/1", "end", &flycheck);
+        assert!(flycheck.borrow().caught_up_with(&idle));
+    }
+
+    #[test]
+    fn a_check_already_running_when_asked_does_not_count() {
+        let flycheck = no_checks();
+        check_progress("rust-analyzer/flycheck/0", "begin", &flycheck);
+        let when_asked = flycheck.borrow().clone();
+
+        // It is cancelled to make way for the one asked for.
+        check_progress("rust-analyzer/flycheck/0", "end", &flycheck);
+        assert!(!flycheck.borrow().caught_up_with(&when_asked));
+
+        check_progress("rust-analyzer/flycheck/0", "begin", &flycheck);
+        assert!(!flycheck.borrow().caught_up_with(&when_asked));
+
+        check_progress("rust-analyzer/flycheck/0", "end", &flycheck);
+        assert!(flycheck.borrow().caught_up_with(&when_asked));
+    }
+
+    #[test]
+    fn progress_of_anything_but_a_check_is_not_taken_for_one() {
+        let flycheck = no_checks();
+        check_progress("rustAnalyzer/cachePriming", "begin", &flycheck);
+        check_progress("rustAnalyzer/cachePriming", "end", &flycheck);
+        assert_eq!(*flycheck.borrow(), Flycheck::default());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_load_counts_as_a_reason_to_check_and_a_repeat_of_it_does_not() {
+        let progress: ProgressMap = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let flycheck = no_checks();
+        let grace = Duration::from_millis(500);
+        assert_eq!(flycheck.borrow().quiet_from(grace), None);
+
+        handle_server_status(&status(false), &progress, &flycheck);
+        assert_eq!(flycheck.borrow().quiet_from(grace), None);
+
+        let loaded_at = Instant::now();
+        handle_server_status(&status(true), &progress, &flycheck);
+        assert_eq!(flycheck.borrow().quiet_from(grace), Some(loaded_at + grace));
+
+        // rust-analyzer repeats its status; only the change starts a check.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        handle_server_status(&status(true), &progress, &flycheck);
+        assert_eq!(flycheck.borrow().quiet_from(grace), Some(loaded_at + grace));
+    }
+
     #[test]
     fn only_the_last_stderr_lines_are_kept_and_long_ones_are_cut() {
         let tail: StderrTail = Arc::new(parking_lot::Mutex::new(VecDeque::new()));
@@ -621,14 +786,14 @@ mod tests {
         let progress: ProgressMap = Arc::new(parking_lot::Mutex::new(HashMap::new()));
         assert_eq!(quiescent_state(&progress), None);
 
-        handle_server_status(&status(false), &progress);
+        handle_server_status(&status(false), &progress, &no_checks());
         assert_eq!(quiescent_state(&progress), Some(false));
 
-        handle_server_status(&status(true), &progress);
+        handle_server_status(&status(true), &progress, &no_checks());
         assert_eq!(quiescent_state(&progress), Some(true));
 
         // A reload makes rust-analyzer busy again.
-        handle_server_status(&status(false), &progress);
+        handle_server_status(&status(false), &progress, &no_checks());
         assert_eq!(quiescent_state(&progress), Some(false));
     }
 
@@ -642,8 +807,8 @@ mod tests {
             })
         };
 
-        handle_progress(&note("begin"), &progress);
-        handle_progress(&note("end"), &progress);
+        handle_progress(&note("begin"), &progress, &no_checks());
+        handle_progress(&note("end"), &progress, &no_checks());
 
         let ended = progress
             .lock()
@@ -658,6 +823,7 @@ mod tests {
         handle_server_status(
             &json!({ "method": "experimental/serverStatus", "params": { "health": "ok" } }),
             &progress,
+            &no_checks(),
         );
         assert_eq!(quiescent_state(&progress), None);
     }

@@ -34,12 +34,22 @@ pub struct DirectServer {
 impl DirectServer {
     /// Start the server in `workspace` against the real rust-analyzer.
     pub fn spawn(workspace: &Path, envs: &[(&str, &str)]) -> Self {
-        Self::start(workspace, envs, None)
+        Self::start(workspace, &[], envs, None)
     }
 
     /// Start the server in `workspace` against the scripted rust-analyzer,
     /// which follows `scenario` (see `fake_rust_analyzer.py`).
     pub fn spawn_scripted(workspace: &Path, scenario: Value, envs: &[(&str, &str)]) -> Self {
+        Self::spawn_scripted_with_options(workspace, scenario, &[], envs)
+    }
+
+    /// As [`Self::spawn_scripted`], with command-line options for the server.
+    pub fn spawn_scripted_with_options(
+        workspace: &Path,
+        scenario: Value,
+        options: &[&str],
+        envs: &[(&str, &str)],
+    ) -> Self {
         let scratch = TempDir::new().expect("temp dir for the scripted rust-analyzer");
         let script =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/integration/fake_rust_analyzer.py");
@@ -66,14 +76,20 @@ impl DirectServer {
             ("FAKE_RA_LOG", &log_str),
         ];
         all.extend_from_slice(envs);
-        let mut server = Self::start(workspace, &all, Some(log.clone()));
+        let mut server = Self::start(workspace, options, &all, Some(log.clone()));
         server._scratch = Some(scratch);
         server
     }
 
-    fn start(workspace: &Path, envs: &[(&str, &str)], log: Option<PathBuf>) -> Self {
+    fn start(
+        workspace: &Path,
+        options: &[&str],
+        envs: &[(&str, &str)],
+        log: Option<PathBuf>,
+    ) -> Self {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_rust-analyzer-mcp"));
-        cmd.current_dir(workspace)
+        cmd.args(options)
+            .current_dir(workspace)
             // Keep the workspace list of the developer's own sessions out of it.
             .env("RUST_ANALYZER_MCP_STATE_DIR", "")
             .stdin(Stdio::piped())
@@ -142,6 +158,48 @@ impl DirectServer {
                 return message;
             }
         }
+    }
+
+    /// Call several tools at once and return their payloads in the order
+    /// asked, each of which must be a success.
+    pub fn tool_payloads_at_once(&mut self, calls: &[(&str, Value)]) -> Vec<Value> {
+        let mut ids = Vec::new();
+        for (name, arguments) in calls {
+            self.next_id += 1;
+            ids.push(self.next_id);
+            self.write(&json!({
+                "jsonrpc": "2.0",
+                "id": self.next_id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }));
+        }
+
+        let mut answers: Vec<Option<Value>> = vec![None; ids.len()];
+        while answers.iter().any(Option::is_none) {
+            let message = self
+                .responses
+                .recv_timeout(RESPONSE_TIMEOUT)
+                .unwrap_or_else(|_| panic!("not every call answered within {RESPONSE_TIMEOUT:?}"));
+            let Some(at) = message
+                .get("id")
+                .and_then(Value::as_u64)
+                .and_then(|id| ids.iter().position(|asked| *asked == id))
+            else {
+                continue;
+            };
+            assert!(
+                message.get("error").is_none(),
+                "{} failed: {}",
+                calls[at].0,
+                message["error"]
+            );
+            let text = message["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{} returned no text content: {message}", calls[at].0));
+            answers[at] = Some(serde_json::from_str(text).expect("a JSON payload"));
+        }
+        answers.into_iter().flatten().collect()
     }
 
     /// Call a tool and return the whole JSON-RPC response, error or not.

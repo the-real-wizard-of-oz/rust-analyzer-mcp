@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 use crate::{
     config::workspace_load_wait,
     diagnostics::format_diagnostics,
-    lsp::RustAnalyzerClient,
+    lsp::{Coverage, RustAnalyzerClient},
     protocol::mcp::{ContentItem, ToolResult},
 };
 
@@ -1340,44 +1340,21 @@ async fn handle_diagnostics(
     let ws = server.resolve_workspace(&args).await?;
     let uri = ws.open_document_if_needed(&file_path).await?;
     let client = ws.current_client().await?;
-    // Give a loading workspace its time, then report what there is: unlike a
-    // lookup, a diagnostics list is still worth having when it is incomplete.
-    client.wait_until_loaded(workspace_load_wait()).await;
 
-    // Try once eagerly — diagnostics may already be cached from a prior call.
-    let mut result = match client.diagnostics(&uri).await {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::debug!("Initial diagnostics fetch failed, will wait: {}", e);
-            json!([])
-        }
-    };
-
-    // If nothing's there yet, wait for the connection task to publish something
-    // for us. Each wake-up could be for a different URI, so we re-check the
-    // map after each pulse and bail out as soon as ours is non-empty or the
-    // overall budget expires.
-    let total_budget = tokio::time::Duration::from_secs(8);
-    let pulse_timeout = tokio::time::Duration::from_secs(2);
-    let deadline = tokio::time::Instant::now() + total_budget;
-    while result.as_array().is_some_and(|a| a.is_empty()) {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let wait = pulse_timeout.min(remaining);
-        if !client.wait_for_diagnostics_change(wait).await {
-            // No publish in this window; one more chance to read whatever's there.
-            break;
-        }
-        match client.diagnostics(&uri).await {
-            Ok(v) => result = v,
-            Err(e) => tracing::debug!("Transient diagnostics error after pulse: {}", e),
-        }
-    }
-
-    let diagnostics = format_diagnostics(&file_path, &result);
+    let fresh = client.fresh_diagnostics(&uri).await?;
+    let mut diagnostics = format_diagnostics(&file_path, &fresh.items);
+    report_coverage(&mut diagnostics, fresh.coverage);
     wrap(diagnostics)
+}
+
+/// Says in the report itself how far it can be relied on. Unlike a lookup, a
+/// diagnostics list is still worth having when it is incomplete — but only if
+/// it cannot be mistaken for the whole of it, least of all when it is empty.
+fn report_coverage(report: &mut Value, coverage: Coverage) {
+    report["complete"] = json!(coverage.is_complete());
+    if let Some(note) = coverage.note() {
+        report["note"] = json!(note);
+    }
 }
 
 async fn handle_workspace_diagnostics(
@@ -1394,15 +1371,15 @@ async fn handle_workspace_diagnostics(
     let snippet_opts = params::snippet_opts(&args);
     let ws = server.resolve_workspace(&args).await?;
     let client = ws.ensure_client_started().await?;
-    client.wait_until_loaded(workspace_load_wait()).await;
-    let result = client.workspace_diagnostics().await?;
+    let fresh = client.fresh_workspace_diagnostics().await?;
     let workspace_root = ws.root_clone();
-    let formatted = format_workspace_diagnostics(&workspace_root, &result);
+    let formatted = format_workspace_diagnostics(&workspace_root, &fresh.items);
     let paginated = paginate_workspace_diagnostics(formatted, cursor, limit, verbose);
-    let enriched = match snippet_opts {
+    let mut enriched = match snippet_opts {
         Some(o) => enrich_workspace_diagnostics(paginated, o),
         None => paginated,
     };
+    report_coverage(&mut enriched, fresh.coverage);
     wrap(enriched)
 }
 

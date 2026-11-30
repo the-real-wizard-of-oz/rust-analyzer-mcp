@@ -160,7 +160,8 @@ back to loading, for instance after a `Cargo.toml` change.
 
 - Tools that answer from one file alone are never held up: `symbols`, `format`,
   `syntax_tree`. They are what is left to ask while a large workspace loads.
-- `diagnostics` and `workspace_diagnostics` wait, then report what there is.
+- `diagnostics` and `workspace_diagnostics` wait, then report what there is, marked
+  `"complete": false` with a `note` that says why.
 - `rename` and `move_file` produce edits; they refuse during a load even when the wait is
   turned off.
 
@@ -170,7 +171,7 @@ in milliseconds.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `RUST_ANALYZER_MCP_REQUEST_TIMEOUT_SECS` | `120` | Timeout of a single LSP request. |
+| `RUST_ANALYZER_MCP_REQUEST_TIMEOUT_SECS` | `120` | Timeout of a single LSP request, and the longest a diagnostics call waits for its cargo check. |
 | `RUST_ANALYZER_MCP_WORKSPACE_LOAD_WAIT_SECS` | `120` | Longest a tool call waits for the workspace to load. `0` turns the wait off: tools answer from whatever is loaded. |
 
 ### Claude Desktop Configuration
@@ -217,14 +218,36 @@ In a multi-workspace setup every tool accepts an optional `workspace_id` argumen
 
 ### Diagnostics & hover
 
-- **`diagnostics`** — Per-file compiler diagnostics. Each item carries the LSP fields plus
-  rust-analyzer's extensions: `data.rendered` (cargo-formatted error block with ASCII pointers,
-  read this first when fixing a bug), `codeDescription.href` (link to the error-index doc),
-  and `tags` (e.g. `[1]` for unused code). Every file the server has already opened is re-synced
-  from disk before each tool call, so edits made outside rust-analyzer (Edit tool, git checkout)
-  are reflected; see [External edits](#external-edits).
-- **`workspace_diagnostics`** — All diagnostics workspace-wide. Files paginated (default 50 per
-  page); `summary` totals always cover the full workspace.
+- **`diagnostics`** — Per-file diagnostics of the file as it is on disk now: the call makes
+  rust-analyzer run its cargo check, waits for it, and reports the compiler's diagnostics
+  together with rust-analyzer's own. Each item carries the LSP fields plus rust-analyzer's
+  extensions: `data.rendered` (cargo-formatted error block with ASCII pointers, read this first
+  when fixing a bug), `codeDescription.href` (link to the error-index doc), and `tags` (e.g.
+  `[1]` for unused code).
+- **`workspace_diagnostics`** — The same for the whole workspace: every file the check had
+  something to say about, opened or not. Files paginated (default 50 per page); `summary`
+  totals always cover the full workspace.
+
+Both answers carry `complete`. It is `false`, with a `note` saying why, when the report may be
+missing something: the workspace was still loading, the cargo check had not finished within the
+request timeout, or rust-analyzer never started it. An empty list with `"complete": false` does
+not mean the code compiles; ask again.
+
+What the check costs is rust-analyzer's `check.*` settings' to decide, and on a large workspace
+worth deciding (see [Command Line and rust-analyzer Settings](#command-line-and-rust-analyzer-settings)):
+
+- The check is `cargo check` run by rust-analyzer in the workspace's own target directory. It
+  takes cargo's build lock, so it waits for a build that is running there and a build started
+  meanwhile waits for it. `--config cargo.targetDir=true` gives rust-analyzer a directory of
+  its own, at the price of a second set of build artifacts.
+- By default it covers the whole workspace. `--config check.workspace=false` narrows a
+  `diagnostics` call to the package of the file asked about. rust-analyzer then has no check
+  of the whole workspace to offer, so `workspace_diagnostics` runs none: it reports what the
+  checks of single packages said so far, with `"complete": false`.
+- `--config checkOnSave=false` turns cargo checks off altogether. No check is asked for then;
+  the answers hold only what rust-analyzer works out itself, and a `note` says so.
+- Callers that arrive while a check is under way wait for it instead of restarting it; one
+  more check follows only for those whose code it may not have seen.
 - **`hover`** — Hover documentation/type info. Markdown capped at ~5 KB by default,
   `verbose=true` removes the cap.
 - **`inlay_hints`** — Inferred-type and parameter-name hints for a range.
@@ -367,9 +390,8 @@ workspace keeps the un-prefixed form for backwards compatibility.
   the server's log at `info` level.
 - **External-edit sync.** When a tool is called for a file that has changed on disk (e.g.
   edited via the host's filesystem tools), the server forwards `textDocument/didChange` so
-  rust-analyzer sees the new content. Note: tools that don't open the document themselves
-  (`workspace_diagnostics`) can still read stale state — see the staleness caveat in the
-  Diagnostics section.
+  rust-analyzer sees the new content. `diagnostics` and `workspace_diagnostics` go further and
+  have the code checked as it is at the time of the call; see the Diagnostics section.
 - **Snippet enrichment.** Every location-emitting tool (definition, references, hierarchy,
   composites, …) attaches a `snippet` field with a few lines of surrounding source so a
   follow-up file read isn't needed. Disable per-call with `include_snippets: false`; control

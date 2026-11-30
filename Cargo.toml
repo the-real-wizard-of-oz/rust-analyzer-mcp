@@ -38,6 +38,8 @@ test-support = { path = "test-support" }
 
 # Core testing
 tokio-test = "0.4"
+# Tests that depend on the passing of time run on a paused clock.
+tokio = { version = "1.0", features = ["test-util"] }
 assert_cmd = "2.0"          # For testing CLI behavior
 predicates = "3.0"          # Assertion predicates
 
