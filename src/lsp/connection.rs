@@ -15,7 +15,9 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    config::PROCESS_MONITOR_INTERVAL_MILLIS, lsp::error::LspError, protocol::lsp::LSPResponse,
+    config::{PROCESS_MONITOR_INTERVAL_MILLIS, QUIESCENT_TOKEN},
+    lsp::error::LspError,
+    protocol::lsp::LSPResponse,
 };
 
 pub type ResponseSender = oneshot::Sender<Result<Value, LspError>>;
@@ -275,6 +277,27 @@ async fn handle_lsp_message(
     }
 }
 
+/// Record rust-analyzer's `quiescent` flag under [`QUIESCENT_TOKEN`], so a start
+/// can wait until the workspace is loaded. `send_replace` stores the value even
+/// while nobody is subscribed, which a plain `send` would not.
+fn handle_server_status(json_value: &Value, progress: &ProgressMap) {
+    let Some(quiescent) = json_value
+        .pointer("/params/quiescent")
+        .and_then(Value::as_bool)
+    else {
+        return;
+    };
+
+    debug!("Server status quiescent={}", quiescent);
+
+    let mut map = progress.lock();
+    let sender = map.entry(QUIESCENT_TOKEN.to_string()).or_insert_with(|| {
+        let (tx, _) = watch::channel(false);
+        tx
+    });
+    sender.send_replace(quiescent);
+}
+
 async fn handle_notification(
     json_value: Value,
     diagnostics: &Arc<Mutex<HashMap<String, Vec<Value>>>>,
@@ -293,6 +316,9 @@ async fn handle_notification(
         }
         "$/progress" => {
             handle_progress(&json_value, progress);
+        }
+        "experimental/serverStatus" => {
+            handle_server_status(&json_value, progress);
         }
         _ => {}
     }
@@ -357,7 +383,9 @@ fn handle_progress(json_value: &Value, progress: &ProgressMap) {
             }
         }
         "end" => {
-            let _ = sender.send(true);
+            // `send_replace`, not `send`: `send` drops the value while nobody is
+            // subscribed, and a waiter arriving later would sit out its timeout.
+            sender.send_replace(true);
             info!("Progress {} ended", token);
         }
         _ => {}
@@ -461,6 +489,64 @@ async fn handle_server_request(json_value: Value, stdin: &SharedStdin) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn status(quiescent: bool) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "experimental/serverStatus",
+            "params": { "health": "ok", "quiescent": quiescent, "message": null }
+        })
+    }
+
+    fn quiescent_state(progress: &ProgressMap) -> Option<bool> {
+        progress.lock().get(QUIESCENT_TOKEN).map(|tx| *tx.borrow())
+    }
+
+    #[test]
+    fn server_status_is_recorded_without_a_subscriber_and_follows_later_changes() {
+        let progress: ProgressMap = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        assert_eq!(quiescent_state(&progress), None);
+
+        handle_server_status(&status(false), &progress);
+        assert_eq!(quiescent_state(&progress), Some(false));
+
+        handle_server_status(&status(true), &progress);
+        assert_eq!(quiescent_state(&progress), Some(true));
+
+        // A reload makes rust-analyzer busy again.
+        handle_server_status(&status(false), &progress);
+        assert_eq!(quiescent_state(&progress), Some(false));
+    }
+
+    #[test]
+    fn a_progress_end_nobody_waited_for_is_still_seen_by_a_later_waiter() {
+        let progress: ProgressMap = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let note = |kind: &str| {
+            json!({
+                "method": "$/progress",
+                "params": { "token": "rustAnalyzer/cachePriming", "value": { "kind": kind } }
+            })
+        };
+
+        handle_progress(&note("begin"), &progress);
+        handle_progress(&note("end"), &progress);
+
+        let ended = progress
+            .lock()
+            .get("rustAnalyzer/cachePriming")
+            .map(|tx| *tx.borrow());
+        assert_eq!(ended, Some(true));
+    }
+
+    #[test]
+    fn server_status_without_a_quiescent_flag_changes_nothing() {
+        let progress: ProgressMap = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        handle_server_status(
+            &json!({ "method": "experimental/serverStatus", "params": { "health": "ok" } }),
+            &progress,
+        );
+        assert_eq!(quiescent_state(&progress), None);
+    }
 
     fn entry(
         method: &str,

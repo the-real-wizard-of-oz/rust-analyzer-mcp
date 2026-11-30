@@ -106,6 +106,19 @@ running `add_workspace` once and checking that `workspaces.json` exists in the c
 directory. Set `RUST_ANALYZER_MCP_STATE_DIR` explicitly in the host config if your spawn
 environment doesn't preserve `HOME`.
 
+### Start-up and Timeouts
+
+rust-analyzer is started on the first tool call. That call waits until rust-analyzer reports
+the workspace as loaded, because until then workspace-wide queries come back empty rather
+than failing. On a large workspace the first `workspace_symbol` (or a tool built on it) then
+builds the symbol index, which alone can take longer than half a minute; later calls answer
+in milliseconds.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `RUST_ANALYZER_MCP_REQUEST_TIMEOUT_SECS` | `120` | Timeout of a single LSP request. |
+| `RUST_ANALYZER_MCP_WORKSPACE_LOAD_WAIT_SECS` | `180` | Longest wait for the workspace to load at start; `0` skips the wait. After it the call proceeds best-effort. |
+
 ### Claude Desktop Configuration
 
 Add this to your Claude Desktop configuration (`claude_desktop_config.json`):

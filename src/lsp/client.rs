@@ -19,7 +19,7 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    config::{INDEXING_WAIT_TIMEOUT_SECS, LSP_REQUEST_TIMEOUT_SECS},
+    config::{request_timeout, workspace_load_wait, INDEXING_WAIT_TIMEOUT_SECS, QUIESCENT_TOKEN},
     lsp::{
         connection::{PendingEntry, PendingRequests, PendingTracker, ProgressMap, SharedStdin},
         error::LspError,
@@ -192,8 +192,52 @@ impl RustAnalyzerClient {
             .send_notification("workspace/didChangeConfiguration", Some(config_params))
             .await;
 
+        // Hold the first request back until the workspace is loaded: before
+        // that, rust-analyzer answers workspace-wide queries with an empty
+        // result instead of an error.
+        let wait = workspace_load_wait();
+        if !wait.is_zero() {
+            let started = std::time::Instant::now();
+            if self.wait_until_workspace_loaded(wait).await {
+                info!(
+                    "rust-analyzer loaded the workspace in {:.1}s",
+                    started.elapsed().as_secs_f32()
+                );
+            } else {
+                warn!(
+                    "rust-analyzer did not report the workspace as loaded within {}s; \
+                     continuing, early results may be incomplete",
+                    wait.as_secs()
+                );
+            }
+        }
+
         info!("rust-analyzer client started and initialized");
         Ok(())
+    }
+
+    /// Wait until rust-analyzer reports `quiescent: true`, the process dies, or
+    /// `timeout` elapses. Returns `true` only in the first case.
+    async fn wait_until_workspace_loaded(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self.is_dead() {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            // Short slices, so a process that exits while loading ends the wait.
+            let slice = remaining.min(Duration::from_millis(500));
+            if self
+                .wait_for_progress_end(QUIESCENT_TOKEN, slice)
+                .await
+                .is_ok()
+            {
+                return true;
+            }
+        }
     }
 
     pub(super) async fn send_notification(
@@ -273,7 +317,7 @@ impl RustAnalyzerClient {
         }
 
         // Wait for response with timeout.
-        match tokio::time::timeout(Duration::from_secs(LSP_REQUEST_TIMEOUT_SECS), rx).await {
+        match tokio::time::timeout(request_timeout(), rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(LspError::Cancelled),
             Err(_) => {
@@ -422,6 +466,9 @@ impl RustAnalyzerClient {
                 },
                 "window": {
                     "workDoneProgress": true
+                },
+                "experimental": {
+                    "serverStatusNotification": true
                 }
             }
         });
