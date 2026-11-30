@@ -38,9 +38,6 @@ pub fn start_server(workspace_path: &Path, project_type: &str) -> Result<()> {
         }
         Err(e) => return Err(e.into()),
     };
-    if let Some(socket_dir) = socket_path.parent() {
-        prune_old_logs(socket_dir, DAEMON_LOG_KEPT);
-    }
     // The socket's name does not say whose it is, so the log has to.
     eprintln!(
         "MCP server for {project_type} on {} listening on {}",
@@ -428,37 +425,6 @@ fn binary_stamp(binary: &Path) -> Vec<u8> {
     stamp
 }
 
-/// How long a daemon's log is kept after its last line.
-const DAEMON_LOG_KEPT: Duration = Duration::from_secs(3 * 24 * 60 * 60);
-
-/// Remove the logs in `socket_dir` that nothing has written to for `kept`.
-///
-/// The server binary is part of a socket's name, so every rebuild starts a
-/// log under a new name and nothing ever comes back to the old one. The lock
-/// files beside them are left alone: they are empty, and removing one that a
-/// test run holds would let a second run in beside it.
-fn prune_old_logs(socket_dir: &Path, kept: Duration) {
-    let Ok(entries) = fs::read_dir(socket_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        // `<key>.log`, and `<key>.log.old` it is rotated to.
-        let is_log = path
-            .extension()
-            .is_some_and(|extension| extension == "log" || extension == "old");
-        let untouched_for_long = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age > kept);
-        if is_log && untouched_for_long {
-            let _ = fs::remove_file(&path);
-        }
-    }
-}
-
 /// Where the daemon for `project_type` on `workspace_path` listens.
 ///
 /// A unix socket's path has to fit in `sun_path`: 108 bytes on Linux and 104 on macOS, both
@@ -510,31 +476,6 @@ fn socket_key(project_type: &str, workspace_path: &Path, binary_stamp: &[u8]) ->
 mod tests {
     use super::*;
     use std::{io::Read, process::Child};
-
-    #[test]
-    fn logs_nothing_wrote_to_for_long_are_removed_and_nothing_else() {
-        let dir = tempfile::tempdir().unwrap();
-        let long_ago = std::time::SystemTime::now() - Duration::from_secs(4 * 24 * 60 * 60);
-        let file = |name: &str, old: bool| {
-            let path = dir.path().join(name);
-            let file = fs::File::create(&path).unwrap();
-            if old {
-                file.set_modified(long_ago).unwrap();
-            }
-            path
-        };
-        let old_log = file("0123456789ab.log", true);
-        let old_rotated = file("0123456789ab.log.old", true);
-        let old_lock = file("0123456789ab.lock", true);
-        let recent_log = file("ba9876543210.log", false);
-
-        prune_old_logs(dir.path(), Duration::from_secs(3 * 24 * 60 * 60));
-
-        assert!(!old_log.exists(), "the old log is still there");
-        assert!(!old_rotated.exists(), "the old rotated log is still there");
-        assert!(old_lock.exists(), "a lock file was removed");
-        assert!(recent_log.exists(), "a log still written to was removed");
-    }
 
     #[test]
     fn socket_path_is_one_per_project_type_and_workspace() {
