@@ -16,4 +16,5 @@ mod integration {
     mod settings;
     mod shared_test;
     mod unusual_paths;
+    mod workspace_diagnostics_failures;
 }

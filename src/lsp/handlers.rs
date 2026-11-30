@@ -147,7 +147,8 @@ impl RustAnalyzerClient {
     }
 
     pub async fn workspace_diagnostics(&self) -> Result<Value> {
-        // Try workspace/diagnostic if available, otherwise collect from all open documents.
+        // Try workspace/diagnostic if rust-analyzer offers it, otherwise collect
+        // from all open documents.
         let params = json!({
             "identifier": "rust-analyzer",
             "previousResultId": null
@@ -158,6 +159,12 @@ impl RustAnalyzerClient {
             .await
         {
             Ok(response) => Ok(response),
+            // Only a rust-analyzer that does not offer the request gets the
+            // fallback. A request that timed out, was refused, or died with
+            // rust-analyzer says nothing about the workspace, and the
+            // fallback's report — empty, or whatever was published earlier —
+            // would read as "no errors".
+            Err(e) if !e.is_no_result() => Err(anyhow::Error::new(e)),
             Err(_) => {
                 // Fallback: return diagnostics for all open documents.
                 let mut all_diagnostics = json!({});
