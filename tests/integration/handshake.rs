@@ -34,6 +34,35 @@ async fn initialize_reports_the_version_the_binary_was_built_from() -> Result<()
     Ok(())
 }
 
+#[tokio::test]
+async fn ping_is_answered() -> Result<()> {
+    // The host's liveness check, which it may send before `initialize` and at any point after.
+    // A host is free to treat a failed ping as a dead server.
+    let responses = talk_to_server(&[r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#], 1).await?;
+
+    assert_eq!(responses.len(), 1, "got: {responses:?}");
+    assert_eq!(responses[0]["id"], 3);
+    assert_eq!(responses[0]["result"], serde_json::json!({}));
+    assert!(responses[0].get("error").is_none(), "got: {responses:?}");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_requests_still_get_an_error() -> Result<()> {
+    let responses = talk_to_server(
+        &[r#"{"jsonrpc":"2.0","id":7,"method":"no/such/method"}"#],
+        1,
+    )
+    .await?;
+
+    assert_eq!(responses.len(), 1, "got: {responses:?}");
+    assert_eq!(responses[0]["id"], 7);
+    assert_eq!(responses[0]["error"]["code"], -32601);
+
+    Ok(())
+}
+
 /// Feeds `messages` to a fresh server, one per line, and returns the `expected` responses it
 /// has to give, plus anything it wrote beyond them.
 ///

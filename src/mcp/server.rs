@@ -485,6 +485,9 @@ impl RustAnalyzerMCPServer {
                     }
                 }),
             ),
+            // The host's liveness check. It may arrive before `initialize` and at any point
+            // after, and a host may take a failed one for a dead server.
+            "ping" => MCPResponse::success(request.id, json!({})),
             "tools/list" => {
                 MCPResponse::success(request.id, super::tools::tools_list_result().clone())
             }
