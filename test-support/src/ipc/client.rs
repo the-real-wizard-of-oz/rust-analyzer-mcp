@@ -45,11 +45,19 @@ impl IpcClient {
         })
     }
 
-    /// Connect to or start an IPC MCP server
+    /// Connect to or start an IPC MCP server.
+    ///
+    /// There is one daemon per project type, shared by every client that asks for that type,
+    /// and it serves its clients side by side. Several types map to the same workspace so that
+    /// tests which change daemon-wide state can have a daemon apart from the others.
     pub async fn get_or_create(project_type: &str) -> Result<Self> {
         // Map project types to workspace paths
         let workspace_path = match project_type {
-            "test-project" | "test-project-singleton" | "test-project-concurrent" => {
+            "test-project"
+            | "test-project-singleton"
+            | "test-project-concurrent"
+            | "test-project-registry"
+            | "test-project-set-root" => {
                 let manifest_dir =
                     std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
                 Path::new(&manifest_dir).join("test-project")

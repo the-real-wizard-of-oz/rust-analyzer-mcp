@@ -5,6 +5,17 @@ use std::path::Path;
 // Import test support library
 use test_support::{is_ci, timeouts, IpcClient};
 
+/// The daemon for the tests that add and remove workspaces.
+///
+/// Every test of one project type talks to the same daemon, and the daemon serves them side by
+/// side. The workspace list belongs to the daemon, not to a client, so a test that asserts on
+/// the whole list must not share its daemon with tests that only read: it gets this one.
+const REGISTRY_PROJECT: &str = "test-project-registry";
+
+/// Taken by each test on [`REGISTRY_PROJECT`] for its whole run. They change the same list and
+/// one of them counts its entries, so they take turns rather than run side by side.
+static REGISTRY_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn test_server_initialization() -> Result<()> {
     let mut client = IpcClient::get_or_create("test-project").await?;
@@ -100,7 +111,9 @@ async fn test_all_lsp_tools() -> Result<()> {
 
 #[tokio::test]
 async fn test_workspace_change() -> Result<()> {
-    let mut client = IpcClient::get_or_create("test-project").await?;
+    // Replacing the default workspace restarts rust-analyzer somewhere else for every client
+    // of the daemon, so this test has a daemon to itself.
+    let mut client = IpcClient::get_or_create("test-project-set-root").await?;
     let original_workspace = client.workspace_path().to_path_buf();
 
     // Create a second isolated project to switch to
@@ -125,8 +138,8 @@ async fn test_workspace_change() -> Result<()> {
         }
     }
 
-    // Restore the shared daemon's workspace so other tests on this IpcClient still find their
-    // files.
+    // Put the workspace back: the daemon outlives this test for a few seconds, and a rerun
+    // that reaches it must start from the original workspace.
     client
         .call_tool(
             "rust_analyzer_set_workspace",
@@ -1137,12 +1150,12 @@ async fn test_phase3_resources() -> Result<()> {
 }
 
 /// Phase 3.2 — Multi-Workspace: register a second isolated workspace, run a
-/// tool against it via `workspace_id`, and verify list/remove. The shared
-/// daemon's default workspace must remain untouched so subsequent tests still
-/// find their files.
+/// tool against it via `workspace_id`, and verify list/remove. The daemon's
+/// default workspace must remain untouched.
 #[tokio::test]
 async fn test_phase3_multi_workspace() -> Result<()> {
-    let mut client = IpcClient::get_or_create("test-project").await?;
+    let _turn = REGISTRY_TURN.lock().await;
+    let mut client = IpcClient::get_or_create(REGISTRY_PROJECT).await?;
 
     // Snapshot defaults so we can sanity-check non-interference at the end.
     let list_before = client
@@ -1248,7 +1261,8 @@ async fn test_phase3_multi_workspace() -> Result<()> {
 /// right workspace, default keeps unprefixed aliases for backward compat.
 #[tokio::test]
 async fn test_phase3_multi_workspace_resources() -> Result<()> {
-    let mut client = IpcClient::get_or_create("test-project").await?;
+    let _turn = REGISTRY_TURN.lock().await;
+    let mut client = IpcClient::get_or_create(REGISTRY_PROJECT).await?;
 
     // Add a second isolated workspace so we can verify per-id routing.
     let second = test_support::IsolatedProject::new()?;
@@ -1331,7 +1345,8 @@ async fn test_phase3_multi_workspace_resources() -> Result<()> {
 /// to its new location.
 #[tokio::test]
 async fn test_move_file_renames_module() -> Result<()> {
-    let mut client = IpcClient::get_or_create("test-project").await?;
+    let _turn = REGISTRY_TURN.lock().await;
+    let mut client = IpcClient::get_or_create(REGISTRY_PROJECT).await?;
 
     let project = test_support::IsolatedProject::new()?;
     let add_resp = client
@@ -1412,7 +1427,8 @@ async fn test_move_file_renames_module() -> Result<()> {
 
 #[tokio::test]
 async fn test_move_file_rejects_existing_destination() -> Result<()> {
-    let mut client = IpcClient::get_or_create("test-project").await?;
+    let _turn = REGISTRY_TURN.lock().await;
+    let mut client = IpcClient::get_or_create(REGISTRY_PROJECT).await?;
 
     let project = test_support::IsolatedProject::new()?;
     let add_resp = client
