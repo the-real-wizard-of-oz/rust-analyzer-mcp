@@ -1366,7 +1366,7 @@ async fn handle_diagnostics(
             break;
         }
         let wait = pulse_timeout.min(remaining);
-        if client.wait_for_diagnostics_change(wait).await.is_err() {
+        if !client.wait_for_diagnostics_change(wait).await {
             // No publish in this window; one more chance to read whatever's there.
             break;
         }

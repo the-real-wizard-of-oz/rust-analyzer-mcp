@@ -217,9 +217,9 @@ impl RustAnalyzerClient {
 
         // Start connection handlers. The shared `stdin` lets the response loop
         // reply to server-initiated requests like `window/workDoneProgress/create`.
+        super::connection::spawn_stderr_reader(stderr, Arc::clone(&self.stderr_tail));
         super::connection::start_handlers(
             stdout,
-            stderr,
             super::connection::ServerRequestAnswers {
                 stdin: Arc::clone(&self.stdin),
                 settings: Arc::clone(&self.settings),
@@ -228,7 +228,6 @@ impl RustAnalyzerClient {
             Arc::clone(&self.diagnostics),
             Arc::clone(&self.diagnostics_changed),
             Arc::clone(&self.progress),
-            Arc::clone(&self.stderr_tail),
         );
 
         *self.process.lock().await = Some(child);
@@ -290,7 +289,7 @@ impl RustAnalyzerClient {
             }
             // Short slices, so a process that exits while loading ends the wait.
             let slice = remaining.min(Duration::from_millis(500));
-            let _ = self.wait_for_progress_end(QUIESCENT_TOKEN, slice).await;
+            self.wait_for_progress_end(QUIESCENT_TOKEN, slice).await;
         }
     }
 
@@ -569,8 +568,8 @@ impl RustAnalyzerClient {
 
     /// Wait until rust-analyzer reports `$/progress` `end` for the given token, or
     /// the timeout elapses. If the token has already ended (or never been seen and
-    /// then quickly ends), this returns immediately. Returns `Err(())` on timeout.
-    pub async fn wait_for_progress_end(&self, token: &str, timeout: Duration) -> Result<(), ()> {
+    /// then quickly ends), this returns immediately. Returns whether it ended.
+    pub async fn wait_for_progress_end(&self, token: &str, timeout: Duration) -> bool {
         let mut rx = {
             let mut map = self.progress.lock();
             let sender = map.entry(token.to_string()).or_insert_with(|| {
@@ -581,7 +580,7 @@ impl RustAnalyzerClient {
         };
 
         if *rx.borrow() {
-            return Ok(());
+            return true;
         }
 
         tokio::time::timeout(timeout, async {
@@ -592,21 +591,19 @@ impl RustAnalyzerClient {
             }
         })
         .await
-        .map_err(|_| ())
+        .is_ok()
     }
 
     /// Block until rust-analyzer publishes a `textDocument/publishDiagnostics`
-    /// for *any* URI, or `timeout` elapses. Returns `Ok(())` on a publish,
-    /// `Err(())` on timeout. Call repeatedly in a loop and re-check the
+    /// for *any* URI, or `timeout` elapses. Returns whether there was a
+    /// publish. Call repeatedly in a loop and re-check the
     /// diagnostics map for the URI you actually care about — `Notify` pulses
     /// don't carry payload, so multiple URIs share the same wake-up.
-    pub async fn wait_for_diagnostics_change(&self, timeout: Duration) -> Result<(), ()> {
+    pub async fn wait_for_diagnostics_change(&self, timeout: Duration) -> bool {
         // Subscribe BEFORE the await so we don't miss a pulse that arrives
         // between the caller's last map-check and our `notified()` call.
         let notified = self.diagnostics_changed.notified();
-        tokio::time::timeout(timeout, notified)
-            .await
-            .map_err(|_| ())
+        tokio::time::timeout(timeout, notified).await.is_ok()
     }
 
     pub async fn is_open(&self, uri: &str) -> bool {

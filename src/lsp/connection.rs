@@ -112,19 +112,19 @@ pub struct ServerRequestAnswers {
     pub settings: Arc<Value>,
 }
 
+/// Log rust-analyzer's stderr in the background and keep its last lines.
+pub fn spawn_stderr_reader(stderr: tokio::process::ChildStderr, stderr_tail: StderrTail) {
+    tokio::spawn(handle_stderr(stderr, stderr_tail));
+}
+
 pub fn start_handlers(
     stdout: tokio::process::ChildStdout,
-    stderr: tokio::process::ChildStderr,
     answers: ServerRequestAnswers,
     pending_requests: PendingRequests,
     diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
     diagnostics_changed: Arc<Notify>,
     progress: ProgressMap,
-    stderr_tail: StderrTail,
 ) {
-    // Log stderr in background.
-    tokio::spawn(handle_stderr(stderr, stderr_tail));
-
     // Start response handler task.
     tokio::spawn(handle_stdout(
         stdout,
