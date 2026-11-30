@@ -85,6 +85,7 @@ def log(entry):
 
 
 log({"started": os.getpid()})
+started_by = os.getppid()
 
 
 def send(message):
@@ -208,7 +209,11 @@ while True:
         continue  # an answer to one of our own requests; none are sent
     log({"received": method, "params": message.get("params")})
     if scenario.get("stop_reading_after") == method:
-        threading.Event().wait()
+        # Not reading, it would never learn that the server is gone; a test
+        # that ends by killing the server must not leave this process behind.
+        while os.getppid() == started_by:
+            time.sleep(0.1)
+        os._exit(0)
 
     if "id" not in message:
         document = (message.get("params") or {}).get("textDocument") or {}
