@@ -158,8 +158,10 @@ that needs the index waits for the load to finish, and reports
 rather than passing such an answer on. The wait applies again whenever rust-analyzer goes
 back to loading, for instance after a `Cargo.toml` change.
 
-- Tools that answer from one file alone are never held up: `symbols`, `format`,
-  `syntax_tree`. They are what is left to ask while a large workspace loads.
+- Tools that answer from one file alone are never held up: `symbols` and `syntax_tree`.
+  They are what is left to ask while a large workspace loads. `format` is not among them:
+  asked during the load, rust-analyzer can answer "nothing to change" for a file that does
+  need formatting.
 - `diagnostics` and `workspace_diagnostics` wait, then report what there is, marked
   `"complete": false` with a `note` that says why.
 - `rename` and `move_file` produce edits; they refuse during a load even when the wait is

@@ -90,7 +90,7 @@ fn inject_snippet_opts(schema: &mut Value) {
 // ─── Schema helpers ───────────────────────────────────────────────────────────
 
 fn file_path_prop() -> Value {
-    json!({ "type": "string", "description": "Path to the Rust file" })
+    json!({ "type": "string", "description": "Path to the Rust file: relative to the workspace root, absolute, or a file: URI as tool results give them" })
 }
 
 /// Suffix appended to every line/character description so position-tool callers
@@ -217,7 +217,7 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_format",
-            "Format a Rust file using rust-analyzer",
+            "Format a Rust file using rust-analyzer. Returns the TextEdits to apply, or null when nothing changes; nothing is written to disk. Waits for the workspace to be loaded: asked earlier, rust-analyzer can answer null for a file that does need formatting.",
             file_only_schema(),
         ),
         tool(
@@ -418,7 +418,7 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_get_type_by_name",
-            "Look up a type or item by its name path without needing a file/position. Accepts a `name` like \"Calculator\" or \"crate::auth::User\" or \"serde_json::Value\". Resolves via workspace_symbol on the last segment, filters to entries whose container matches the path prefix, then runs hover + type_definition on the first match. Returns { matches: [...up to 10 candidates], total, shown, primary?: { hover, type_definition, location, errors? } }. The `primary` block is omitted when no match is found; a part of it that rust-analyzer failed to answer is null and named in its `errors`. Useful for code generation: \"can I use X, what methods does it have?\" without already knowing where it's defined. It is built on the workspace symbol search and shares its limits: no match is not evidence that the item does not exist, and `total` is not a count of what exists.",
+            "Look up a type or item by its name path without needing a file/position. Accepts a `name` like \"Calculator\" or \"crate::auth::User\" or \"serde_json::Value\". Resolves via workspace_symbol on the last segment, filters to entries whose container matches the path prefix, then runs hover + type_definition on the first match. Returns { matches: [...up to 10 candidates], total, shown, primary?: { hover, type_definition, location, errors? } }. The `primary` block is omitted when no match is found; a part of it that rust-analyzer failed to answer is null and named in its `errors`, and when the file of the first match could not be opened it holds only `location` and `errors.open`. Useful for code generation: \"can I use X, what methods does it have?\" without already knowing where it's defined. It is built on the workspace symbol search and shares its limits: no match is not evidence that the item does not exist, and `total` is not a count of what exists.",
             json!({
                 "type": "object",
                 "properties": {
@@ -437,7 +437,7 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_move_file",
-            "Move a file or directory inside the workspace, fixing up `mod`-declarations and `use`-imports along the way. Sequence: rust-analyzer computes the WorkspaceEdit via workspace/willRenameFiles, the server applies that edit on disk, then physically renames the file. Returns { moved: { from, to }, edits: { files_changed: [{ uri, edits_applied }], total_edits } }. Both paths are relative to the workspace root unless absolute; both must stay inside the workspace. Fails if the destination already exists.",
+            "Move a file or directory inside the workspace, fixing up `mod`-declarations and `use`-imports along the way. Sequence: rust-analyzer computes the WorkspaceEdit via workspace/willRenameFiles, the server applies that edit on disk, then physically renames the file. Returns { moved: { from, to }, edits: { files_changed: [{ uri, edits_applied }], total_edits } }. Both paths are relative to the workspace root unless absolute or a file: URI; both must lie inside the workspace once symlinks and `..` are resolved. Fails if the destination already exists.",
             json!({
                 "type": "object",
                 "properties": {

@@ -228,8 +228,8 @@ where
 }
 
 /// Like [`with_doc`], for tools whose answer is worked out from the one file
-/// alone (its symbols, its syntax tree, its formatting). They answer correctly
-/// while the workspace is still loading, and are what is left to ask then.
+/// alone (its symbols, its syntax tree). They answer while the workspace is
+/// still loading, and are what is left to ask then.
 async fn with_doc_from_file_alone<F, Fut>(
     server: &Arc<RustAnalyzerMCPServer>,
     args: &Value,
@@ -327,8 +327,12 @@ pub async fn handle_tool_call(
             })
             .await
         }
+        // Gated although it reads one file: asked before the workspace is
+        // loaded, rust-analyzer 1.99 answers `null`, "nothing to change", for
+        // a file that does need formatting (seen on one with an `async fn`).
+        // The edition to format for is a property of the file's crate.
         "rust_analyzer_format" => {
-            with_doc_from_file_alone(server, &args, move |c, uri| async move {
+            with_doc(server, &args, move |c, uri| async move {
                 c.formatting(&uri).await
             })
             .await
@@ -701,7 +705,14 @@ async fn primary_detail(
 
     let opened_uri = match ws.open_document_if_needed(uri_str).await {
         Ok(u) => u,
-        Err(_) => return Value::Null,
+        // Where the match is, and why there is no more to say about it:
+        // without the block the caller would read "no match".
+        Err(e) => {
+            return json!({
+                "location": location.clone(),
+                "errors": { "open": e.to_string() },
+            })
+        }
     };
 
     let (hover_res, type_def_res) = tokio::join!(
@@ -751,36 +762,37 @@ async fn handle_move_file(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> R
 
     let ws = server.resolve_workspace(&args).await?;
     let workspace_root = ws.root_clone();
-    let canonical_root = workspace_root
-        .canonicalize()
-        .unwrap_or_else(|_| workspace_root.clone());
+    let canonical_root = workspace_root.canonicalize().map_err(|e| {
+        anyhow!(
+            "Workspace root {} cannot be resolved: {}",
+            workspace_root.display(),
+            e
+        )
+    })?;
 
-    let from_abs = resolve_under_workspace(&workspace_root, &from);
-    let to_abs = resolve_under_workspace(&workspace_root, &to);
+    let from_abs = resolve_under_workspace(&workspace_root, &from)?;
+    let to_abs = resolve_under_workspace(&workspace_root, &to)?;
 
     if !from_abs.exists() {
         return Err(anyhow!("Source path does not exist: {}", from));
     }
-    if to_abs.exists() {
-        return Err(anyhow!("Destination already exists: {}", to));
-    }
 
     // Both endpoints must stay inside the workspace; we never want
-    // willRenameFiles or the physical mv to escape.
-    let from_canon = from_abs.canonicalize().unwrap_or_else(|_| from_abs.clone());
+    // willRenameFiles or the physical mv to escape. Where each really lies is
+    // settled before anything is created or moved.
+    let from_canon = from_abs
+        .canonicalize()
+        .map_err(|e| anyhow!("Source path {} cannot be resolved: {}", from, e))?;
     if !from_canon.starts_with(&canonical_root) {
         return Err(anyhow!("Source must be inside the workspace: {}", from));
     }
-    // For `to_abs` we can't canonicalize (doesn't exist yet); compare its parent.
-    let to_parent = to_abs
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| to_abs.clone());
-    let to_parent_canon = to_parent
-        .canonicalize()
-        .unwrap_or_else(|_| to_parent.clone());
-    if !to_parent_canon.starts_with(&canonical_root) {
+    let to_abs = resolve_as_far_as_it_exists(&to_abs)
+        .map_err(|e| anyhow!("Destination must be inside the workspace: {} ({})", to, e))?;
+    if !to_abs.starts_with(&canonical_root) {
         return Err(anyhow!("Destination must be inside the workspace: {}", to));
+    }
+    if to_abs.exists() {
+        return Err(anyhow!("Destination already exists: {}", to));
     }
 
     let from_uri = crate::uri::path_to_uri(&from_canon)?;
@@ -823,13 +835,44 @@ async fn handle_move_file(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> R
 
 /// Resolve a tool-supplied path against the workspace root. Absolute paths and
 /// `file:` URIs are kept; relative paths are joined to `workspace_root`.
-fn resolve_under_workspace(workspace_root: &Path, p: &str) -> std::path::PathBuf {
-    let path = crate::uri::uri_to_path(p).unwrap_or_else(|| std::path::PathBuf::from(p));
-    if path.is_absolute() {
-        path
-    } else {
-        workspace_root.join(path)
-    }
+fn resolve_under_workspace(workspace_root: &Path, p: &str) -> Result<std::path::PathBuf> {
+    // Joining an absolute path onto the root yields that path.
+    Ok(workspace_root.join(crate::uri::path_argument(p)?))
+}
+
+/// Where `path` really lies: its longest part that exists with symlinks and
+/// `..` resolved, and the components that do not exist yet behind it.
+///
+/// A path that does not exist cannot be canonicalized whole, and comparing it
+/// unresolved says nothing: `ws/new/../../out` starts with `ws` component by
+/// component, and `ws/link/new` does too wherever `link` points. A `..` among
+/// the components that do not exist yet is refused, since what it would step
+/// out of is not there to be looked at; so is a component that exists but
+/// cannot be resolved, such as a symlink to nowhere.
+fn resolve_as_far_as_it_exists(path: &Path) -> Result<std::path::PathBuf> {
+    let mut existing = path;
+    let mut yet_to_exist = Vec::new();
+    let resolved = loop {
+        if let Ok(resolved) = existing.canonicalize() {
+            break resolved;
+        }
+        if existing.symlink_metadata().is_ok() {
+            return Err(anyhow!("{} cannot be resolved", existing.display()));
+        }
+        // No file name: the path ends in `..`, or there is nothing left of it.
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+            return Err(anyhow!(
+                "`..` behind a directory that does not exist in {}",
+                path.display()
+            ));
+        };
+        yet_to_exist.push(name);
+        existing = parent;
+    };
+    Ok(yet_to_exist
+        .into_iter()
+        .rev()
+        .fold(resolved, |path, name| path.join(name)))
 }
 
 /// Execute a cargo runnable (typically the `cargo_args` returned by

@@ -2,7 +2,7 @@
 //!
 //! Used by `move_file` to materialize the import/mod-decl fixes that
 //! `workspace/willRenameFiles` returns. Reads each affected file, applies its
-//! `TextEdit`s in reverse start-position order (so earlier edits stay
+//! `TextEdit`s from the end of the file to its start (so earlier edits stay
 //! position-stable), and writes the file back.
 //!
 //! Two safety constraints:
@@ -72,30 +72,35 @@ pub(super) fn apply_workspace_edit(edit: &Value, workspace_root: &Path) -> Resul
     Ok(report)
 }
 
-/// Apply a list of TextEdit JSON values to the given source string. Edits are
-/// sorted by start position descending so applying one doesn't shift the
-/// offsets of any not-yet-applied edits.
+/// Apply a list of TextEdit JSON values to the given source string.
+///
+/// Every range refers to `source` as it is before any of the edits, which is
+/// how the LSP defines them. They are applied from the end of the text to its
+/// start, so that one edit does not move the place of another. Among edits
+/// starting at one position the last listed is applied first, which leaves
+/// several inserts at one position in the order they were listed, and an
+/// insert at the start of a replaced range in front of the replacement.
+/// Ranges that overlap are refused: there is no telling what was meant.
 pub(super) fn apply_workspace_edit_str(source: &str, edits: &[Value]) -> Result<String> {
-    let mut typed = Vec::with_capacity(edits.len());
-    for e in edits {
-        typed.push(parse_text_edit(e)?);
+    struct Placed {
+        start: usize,
+        end: usize,
+        index: usize,
+        new_text: String,
     }
-    typed.sort_by(|a, b| {
-        b.start_line
-            .cmp(&a.start_line)
-            .then_with(|| b.start_char.cmp(&a.start_char))
-    });
 
-    let mut buf = source.to_string();
-    for edit in typed {
-        let start = position_to_byte(&buf, edit.start_line, edit.start_char).ok_or_else(|| {
-            anyhow!(
-                "Edit start position {}:{} out of range",
-                edit.start_line,
-                edit.start_char
-            )
-        })?;
-        let end = position_to_byte(&buf, edit.end_line, edit.end_char).ok_or_else(|| {
+    let mut placed = Vec::with_capacity(edits.len());
+    for (index, e) in edits.iter().enumerate() {
+        let edit = parse_text_edit(e)?;
+        let start =
+            position_to_byte(source, edit.start_line, edit.start_char).ok_or_else(|| {
+                anyhow!(
+                    "Edit start position {}:{} out of range",
+                    edit.start_line,
+                    edit.start_char
+                )
+            })?;
+        let end = position_to_byte(source, edit.end_line, edit.end_char).ok_or_else(|| {
             anyhow!(
                 "Edit end position {}:{} out of range",
                 edit.end_line,
@@ -105,7 +110,29 @@ pub(super) fn apply_workspace_edit_str(source: &str, edits: &[Value]) -> Result<
         if end < start {
             return Err(anyhow!("Inverted TextEdit range"));
         }
-        buf.replace_range(start..end, &edit.new_text);
+        placed.push(Placed {
+            start,
+            end,
+            index,
+            new_text: edit.new_text,
+        });
+    }
+    placed.sort_by(|a, b| (b.start, b.end, b.index).cmp(&(a.start, a.end, a.index)));
+    // Sorted from the back: each edit has to end where the one after it in
+    // the text starts, or before.
+    for pair in placed.windows(2) {
+        if pair[1].end > pair[0].start {
+            return Err(anyhow!(
+                "Refusing to apply edits whose ranges overlap (edits {} and {})",
+                pair[1].index,
+                pair[0].index
+            ));
+        }
+    }
+
+    let mut buf = source.to_string();
+    for edit in placed {
+        buf.replace_range(edit.start..edit.end, &edit.new_text);
     }
     Ok(buf)
 }
@@ -305,6 +332,68 @@ mod tests {
         assert_eq!(position_to_byte(s, 2, 3), Some(11));
         // EOF position
         assert_eq!(position_to_byte(s, 3, 0), Some(11));
+    }
+
+    fn edit_at(start: (u32, u32), end: (u32, u32), text: &str) -> Value {
+        json!({
+            "range": {
+                "start": { "line": start.0, "character": start.1 },
+                "end": { "line": end.0, "character": end.1 }
+            },
+            "newText": text
+        })
+    }
+
+    #[test]
+    fn inserts_at_one_position_appear_in_the_order_they_were_listed() {
+        let edits = vec![
+            edit_at((0, 4), (0, 4), "one "),
+            edit_at((0, 4), (0, 4), "two "),
+            edit_at((0, 4), (0, 4), "three "),
+        ];
+        let out = apply_workspace_edit_str("use x;\n", &edits).unwrap();
+        assert_eq!(out, "use one two three x;\n");
+    }
+
+    #[test]
+    fn an_insert_at_the_start_of_a_replaced_range_stays_in_front_of_it() {
+        for edits in [
+            vec![
+                edit_at((0, 4), (0, 4), "pub "),
+                edit_at((0, 4), (0, 7), "bar"),
+            ],
+            vec![
+                edit_at((0, 4), (0, 7), "bar"),
+                edit_at((0, 4), (0, 4), "pub "),
+            ],
+        ] {
+            let out = apply_workspace_edit_str("mod foo;\n", &edits).unwrap();
+            assert_eq!(out, "mod pub bar;\n");
+        }
+    }
+
+    #[test]
+    fn edits_whose_ranges_overlap_are_refused() {
+        let edits = vec![
+            edit_at((0, 4), (0, 7), "bar"),
+            edit_at((0, 6), (0, 8), "z!"),
+        ];
+        let refused = apply_workspace_edit_str("mod foo;\n", &edits).unwrap_err();
+        assert!(refused.to_string().contains("overlap"), "{refused}");
+
+        // Two replacements of the same range are an overlap too.
+        let edits = vec![
+            edit_at((0, 4), (0, 7), "bar"),
+            edit_at((0, 4), (0, 7), "baz"),
+        ];
+        assert!(apply_workspace_edit_str("mod foo;\n", &edits).is_err());
+
+        // Touching ranges are not.
+        let edits = vec![edit_at((0, 0), (0, 3), "use"), edit_at((0, 3), (0, 4), "_")];
+        assert_eq!(
+            apply_workspace_edit_str("mod foo;\n", &edits).unwrap(),
+            "use_foo;\n"
+        );
     }
 
     #[test]

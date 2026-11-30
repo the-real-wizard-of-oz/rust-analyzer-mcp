@@ -47,6 +47,9 @@ fn tools_that_need_the_index_report_a_loading_workspace_instead_of_an_empty_answ
         ("rust_analyzer_references", at_origin("src/lib.rs")),
         ("rust_analyzer_explore_symbol", at_origin("src/lib.rs")),
         ("rust_analyzer_impact", at_origin("src/lib.rs")),
+        // A formatting worked out before the load can be for the wrong
+        // edition, and the caller writes it to the file.
+        ("rust_analyzer_format", json!({ "file_path": "src/lib.rs" })),
         (
             "rust_analyzer_workspace_symbol",
             json!({ "query": "answer" }),
@@ -70,6 +73,7 @@ fn tools_that_need_the_index_report_a_loading_workspace_instead_of_an_empty_answ
                 "textDocument/hover"
                     | "textDocument/references"
                     | "textDocument/definition"
+                    | "textDocument/formatting"
                     | "workspace/symbol"
                     | "textDocument/prepareCallHierarchy"
             )

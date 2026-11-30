@@ -42,6 +42,20 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     url.to_file_path().ok()
 }
 
+/// The path a tool call names with `arg`: `arg` itself, or the path of the `file:` URI it is.
+///
+/// A `file:` URI that names no local path -- one with a host part, say -- is an error. Taken for
+/// a relative path instead it would name a directory called `file:` under the workspace root,
+/// which is nothing its sender can have meant.
+pub fn path_argument(arg: &str) -> Result<PathBuf> {
+    match Url::parse(arg) {
+        Ok(url) if url.scheme() == "file" => url
+            .to_file_path()
+            .map_err(|()| anyhow!("{arg} is a file URI that names no local path")),
+        _ => Ok(PathBuf::from(arg)),
+    }
+}
+
 /// `path` made absolute, in the plainest spelling the platform has for it.
 ///
 /// Canonicalizing is what gets the real spelling of a path whose case or symlinks differ from

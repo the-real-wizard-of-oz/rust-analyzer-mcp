@@ -161,3 +161,39 @@ fn a_composite_names_the_part_that_failed_instead_of_showing_it_empty() {
     );
     assert!(impact["tests"].get("error").is_none(), "{impact}");
 }
+
+#[test]
+fn get_type_by_name_says_why_it_has_no_detail_on_a_match_it_could_not_open() {
+    let (dir, _lib) = scratch_crate();
+    let gone = format!("file://{}/src/gone.rs", dir.path().display());
+    let mut server = server_answering(
+        dir.path(),
+        json!({
+            "workspace/symbol": [{ "result": [{
+                "name": "Gone",
+                "kind": 23,
+                "location": {
+                    "uri": gone,
+                    "range": {
+                        "start": { "line": 0, "character": 11 },
+                        "end": { "line": 0, "character": 15 }
+                    }
+                }
+            }]}]
+        }),
+    );
+
+    let found = server.tool_payload("rust_analyzer_get_type_by_name", json!({ "name": "Gone" }));
+
+    assert_eq!(
+        found["primary"]["location"]["uri"],
+        gone.as_str(),
+        "{found}"
+    );
+    assert!(
+        found["primary"]["errors"]["open"]
+            .as_str()
+            .is_some_and(|e| e.contains("gone.rs")),
+        "get_type_by_name hid why there is no detail: {found}"
+    );
+}

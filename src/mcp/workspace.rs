@@ -140,17 +140,15 @@ impl WorkspaceEntry {
     /// The absolute path a tool call means by `file_path`: a path relative to
     /// the workspace root, an absolute path, or a `file:` URI. Tool results
     /// name files by URI, and callers hand those straight back.
-    pub fn resolve_path(&self, file_path: &str) -> PathBuf {
-        let path = match uri::uri_to_path(file_path) {
-            Some(path) => path,
-            // Joining an absolute path onto the root yields that path, so this covers both.
-            None => self.root.read().join(file_path),
-        };
-        uri::absolute(&path)
+    pub fn resolve_path(&self, file_path: &str) -> Result<PathBuf> {
+        // Joining an absolute path onto the root yields that path, so this
+        // covers a relative path, an absolute one and the path of a URI.
+        let path = self.root.read().join(uri::path_argument(file_path)?);
+        Ok(uri::absolute(&path))
     }
 
     pub async fn open_document_if_needed(&self, file_path: &str) -> Result<String> {
-        let absolute_path = self.resolve_path(file_path);
+        let absolute_path = self.resolve_path(file_path)?;
         let uri = uri::path_to_uri(&absolute_path)?;
 
         let client = self.ensure_client_started().await?;
@@ -391,8 +389,23 @@ mod tests {
         assert!(as_uri.contains("w%C3%B6rk%20space"), "{as_uri}");
 
         for spelling in ["src/lib.rs", absolute.to_str().unwrap(), as_uri.as_str()] {
-            assert_eq!(entry.resolve_path(spelling), absolute, "{spelling}");
+            assert_eq!(
+                entry.resolve_path(spelling).unwrap(),
+                absolute,
+                "{spelling}"
+            );
         }
+    }
+
+    #[test]
+    fn a_file_uri_with_a_host_is_no_path_under_the_workspace() {
+        let dir = TempDir::new().unwrap();
+        let entry = make_workspace(&dir, "demo");
+
+        let refused = entry
+            .resolve_path("file://elsewhere/src/lib.rs")
+            .unwrap_err();
+        assert!(refused.to_string().contains("file URI"), "{refused}");
     }
 
     #[test]
@@ -402,7 +415,7 @@ mod tests {
         let entry = make_workspace(&dir, "demo");
 
         assert_eq!(
-            entry.resolve_path("src/nowhere.rs"),
+            entry.resolve_path("src/nowhere.rs").unwrap(),
             entry.root_clone().join("src/nowhere.rs")
         );
     }

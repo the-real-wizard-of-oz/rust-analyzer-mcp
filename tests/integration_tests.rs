@@ -10,6 +10,7 @@ mod integration {
     mod handshake;
     mod ipc_retry;
     mod mcp_server_test;
+    mod path_arguments;
     mod readiness;
     mod refusals;
     mod rename_file_operations;
