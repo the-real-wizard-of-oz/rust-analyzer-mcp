@@ -17,8 +17,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     config::{
-        PROCESS_MONITOR_INTERVAL_MILLIS, QUIESCENT_TOKEN, STDERR_DRAIN_LIMIT_MILLIS,
-        STDERR_TAIL_LINES,
+        PANIC_BACKTRACE_LINES, PANIC_TO_EXIT_LIMIT_SECS, PROCESS_MONITOR_INTERVAL_MILLIS,
+        QUIESCENT_TOKEN, STDERR_DRAIN_LIMIT_MILLIS, STDERR_TAIL_LINES,
     },
     lsp::error::LspError,
     protocol::lsp::LSPResponse,
@@ -37,10 +37,17 @@ pub type StderrTail = Arc<parking_lot::Mutex<StderrMemory>>;
 /// The part of rust-analyzer's stderr that is kept.
 #[derive(Debug, Default)]
 pub struct StderrMemory {
-    /// The first panic reported: its `panicked at` line and the line after it,
-    /// which is the message. A backtrace of dozens of frames follows a panic,
-    /// so the last lines alone are frames and no longer say what went wrong.
+    /// The panic rust-analyzer may be dying of: its `panicked at` line and the
+    /// line after it, which is the message. A backtrace of dozens of frames
+    /// follows a panic, so the last lines alone are frames and no longer say
+    /// what went wrong.
     panic: Vec<String>,
+    /// When that panic was written, and how many lines were written after its
+    /// first. rust-analyzer survives a panic in a request handler, which is
+    /// written here all the same; such a panic must not be passed off as the
+    /// cause of an exit that came later.
+    panic_at: Option<Instant>,
+    lines_since_panic: usize,
     /// The last lines, oldest first.
     tail: VecDeque<String>,
 }
@@ -48,8 +55,17 @@ pub struct StderrMemory {
 impl StderrMemory {
     fn remember(&mut self, line: &str) {
         let line: String = line.chars().take(STDERR_TAIL_LINE_CHARS).collect();
-        if self.panic.len() == 1 || (self.panic.is_empty() && line.contains("panicked at")) {
-            self.panic.push(line.clone());
+        if line.contains("panicked at") && self.panic_was_survived() {
+            // A panic that follows another closely is left out here: it is a
+            // thread dying of the first, and the first is the cause.
+            self.panic = vec![line.clone()];
+            self.panic_at = Some(Instant::now());
+            self.lines_since_panic = 0;
+        } else if !self.panic.is_empty() {
+            self.lines_since_panic += 1;
+            if self.panic.len() == 1 {
+                self.panic.push(line.clone());
+            }
         }
         if self.tail.len() == STDERR_TAIL_LINES {
             self.tail.pop_front();
@@ -57,11 +73,21 @@ impl StderrMemory {
         self.tail.push_back(line);
     }
 
-    /// The panic, unless the last lines still show it, and the last lines.
+    /// Whether there is no panic rust-analyzer could still be dying of: none
+    /// was written, or more than a backtrace was written since, or too long
+    /// ago for an exit now to be its doing.
+    fn panic_was_survived(&self) -> bool {
+        let limit = Duration::from_secs(PANIC_TO_EXIT_LIMIT_SECS);
+        self.panic_at
+            .is_none_or(|at| self.lines_since_panic > PANIC_BACKTRACE_LINES || at.elapsed() > limit)
+    }
+
+    /// The panic rust-analyzer is dying of, unless the last lines still show
+    /// it, and the last lines.
     fn panic_and_tail(&self) -> (Vec<String>, Vec<String>) {
         let tail: Vec<String> = self.tail.iter().cloned().collect();
         let shown = self.panic.first().is_none_or(|first| tail.contains(first));
-        let panic = if shown {
+        let panic = if shown || self.panic_was_survived() {
             Vec::new()
         } else {
             self.panic.clone()
@@ -989,6 +1015,72 @@ mod tests {
             ]
         );
         assert_eq!(kept.len(), STDERR_TAIL_LINES);
+    }
+
+    fn remember_panic(tail: &StderrTail, thread: &str, message: &str) {
+        remember_stderr_line(tail, &format!("thread '{thread}' panicked at lib.rs:1:1:"));
+        remember_stderr_line(tail, message);
+        remember_stderr_line(tail, "stack backtrace:");
+        for frame in 0..STDERR_TAIL_LINES {
+            remember_stderr_line(tail, &format!("{frame}: frame"));
+        }
+    }
+
+    #[test]
+    fn a_panic_that_was_survived_is_not_the_cause_once_more_than_a_backtrace_followed_it() {
+        let tail = StderrTail::default();
+        remember_panic(&tail, "worker", "a request went wrong");
+        assert!(!tail.lock().panic_and_tail().0.is_empty());
+
+        for n in 0..PANIC_BACKTRACE_LINES {
+            remember_stderr_line(&tail, &format!("later output {n}"));
+        }
+
+        assert!(tail.lock().panic_and_tail().0.is_empty());
+    }
+
+    #[test]
+    fn a_later_panic_takes_the_place_of_one_that_was_survived() {
+        let tail = StderrTail::default();
+        remember_panic(&tail, "worker", "a request went wrong");
+        for n in 0..PANIC_BACKTRACE_LINES {
+            remember_stderr_line(&tail, &format!("later output {n}"));
+        }
+
+        remember_panic(&tail, "main", "the loop gave up");
+
+        assert_eq!(
+            tail.lock().panic_and_tail().0,
+            ["thread 'main' panicked at lib.rs:1:1:", "the loop gave up"]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_long_before_an_exit_without_a_word_is_not_given_as_its_cause() {
+        let tail = StderrTail::default();
+        remember_panic(&tail, "worker", "a request went wrong");
+
+        tokio::time::advance(Duration::from_secs(PANIC_TO_EXIT_LIMIT_SECS - 1)).await;
+        assert!(!tail.lock().panic_and_tail().0.is_empty());
+
+        // Killed for its memory, say: nothing more is written.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(tail.lock().panic_and_tail().0.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_after_one_survived_long_ago_is_the_one_reported() {
+        let tail = StderrTail::default();
+        remember_panic(&tail, "worker", "a request went wrong");
+
+        // Little was written since, but long ago: not the same event.
+        tokio::time::advance(Duration::from_secs(600)).await;
+        remember_panic(&tail, "main", "the loop gave up");
+
+        assert_eq!(
+            tail.lock().panic_and_tail().0,
+            ["thread 'main' panicked at lib.rs:1:1:", "the loop gave up"]
+        );
     }
 
     #[test]

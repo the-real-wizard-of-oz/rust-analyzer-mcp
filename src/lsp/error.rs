@@ -39,8 +39,8 @@ pub enum LspError {
 
 impl LspError {
     /// The error for a rust-analyzer that is gone, carrying the only account
-    /// there is of why: its exit status, the panic it reported if that is no
-    /// longer among its last lines, and the last lines it wrote to stderr.
+    /// there is of why: its exit status, the panic it was dying of if that is
+    /// no longer among its last lines, and the last lines it wrote to stderr.
     pub fn process_died(status: Option<&str>, panic: &[String], last_output: &[String]) -> Self {
         let mut detail = String::new();
         if let Some(status) = status {

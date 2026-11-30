@@ -98,6 +98,18 @@ pub const GRACEFUL_SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 /// How many of rust-analyzer's last stderr lines are kept to explain an exit.
 pub const STDERR_TAIL_LINES: usize = 20;
 
+/// How many stderr lines after a panic it still counts as what rust-analyzer
+/// is dying of. A backtrace follows a panic, two lines to a frame and a
+/// hundred frames deep on rust-analyzer's stacks; a panic of another thread
+/// inside that span is that thread dying of the first, and a panic with more
+/// than that written after it was survived.
+pub const PANIC_BACKTRACE_LINES: usize = 256;
+
+/// How long after a panic an exit still counts as caused by it. A process that
+/// dies of a panic is gone once the backtrace is written, which takes seconds
+/// at most; one that is killed later writes nothing, so only the time tells.
+pub const PANIC_TO_EXIT_LIMIT_SECS: u64 = 30;
+
 /// How long the report on an exit waits for the end of rust-analyzer's stderr,
 /// so that what it wrote on its way out is in it. A limit, because a process
 /// rust-analyzer started can keep the pipe open after it.
