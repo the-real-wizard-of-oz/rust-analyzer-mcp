@@ -50,24 +50,6 @@ tokio::task_local! {
     pub(crate) static CURRENT_MCP_REQUEST_ID: String;
 }
 
-/// Why a message could not be written to rust-analyzer.
-enum WriteFailure {
-    /// There is no connection (any more).
-    NoStdin,
-    Io(std::io::Error),
-    /// Its turn to write did not come in time; nothing was written.
-    TimedOut,
-    /// The write itself did not get through in time; rust-analyzer was ended.
-    StoppedReading,
-}
-
-fn stopped_reading() -> LspError {
-    LspError::Transport(
-        "rust-analyzer has stopped reading its input and was ended; the next call starts it anew"
-            .to_string(),
-    )
-}
-
 /// Tracks state of a document opened in rust-analyzer so we can avoid
 /// redundant disk reads and emit `didChange` only when content actually
 /// differs.
@@ -357,56 +339,45 @@ impl RustAnalyzerClient {
 
         debug!("Sending LSP notification: {}", method);
 
-        let deadline = tokio::time::Instant::now() + request_timeout();
-        match self.write_message(&message, deadline).await {
-            Ok(()) => Ok(()),
-            Err(WriteFailure::NoStdin) => Err(anyhow!("No stdin available")),
-            Err(WriteFailure::Io(e)) => Err(e.into()),
-            Err(WriteFailure::TimedOut) => Err(LspError::Timeout(method.to_string()).into()),
-            Err(WriteFailure::StoppedReading) => Err(stopped_reading().into()),
-        }
+        // Under the stdin lock so concurrent senders don't interleave headers/bodies.
+        let mut stdin_lock = self.stdin.lock().await;
+        let stdin = stdin_lock
+            .as_mut()
+            .ok_or_else(|| anyhow!("No stdin available"))?;
+
+        stdin.write_all(message.as_bytes()).await?;
+        stdin.flush().await?;
+        Ok(())
     }
 
-    /// Write one framed message to rust-analyzer, by `deadline` at the latest.
+    /// Tell rust-analyzer to stop working on the requests with these ids,
+    /// within a limit of its own.
     ///
-    /// rust-analyzer reads its input on a thread of its own, so a write that
-    /// does not get through means it has stopped reading altogether: stopped,
-    /// frozen, or stuck. Every writer behind this one would wait as long, and
-    /// so would whoever waits for a lock a writer holds. Past the deadline the
-    /// message may be in the pipe in part, and nothing written after it would
-    /// be understood, so the connection is given up: rust-analyzer is killed,
-    /// the monitor reports it gone, and the next call starts a new one.
-    async fn write_message(
-        &self,
-        message: &str,
-        deadline: tokio::time::Instant,
-    ) -> Result<(), WriteFailure> {
-        // Under the stdin lock so concurrent senders don't interleave headers/bodies.
-        let Ok(mut stdin_lock) = tokio::time::timeout_at(deadline, self.stdin.lock()).await else {
-            // Nothing of this message was written: the stream is still in step.
-            return Err(WriteFailure::TimedOut);
-        };
-        let Some(stdin) = stdin_lock.as_mut() else {
-            return Err(WriteFailure::NoStdin);
-        };
-        let writing = async {
-            stdin.write_all(message.as_bytes()).await?;
-            stdin.flush().await
-        };
-        match tokio::time::timeout_at(deadline, writing).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(WriteFailure::Io(e)),
-            Err(_) => {
-                *stdin_lock = None;
-                drop(stdin_lock);
-                warn!("rust-analyzer has stopped reading its input; ending it");
-                if let Some(process) = self.process.lock().await.as_mut() {
-                    if let Err(e) = process.start_kill() {
-                        warn!("Failed to kill rust-analyzer process: {}", e);
-                    }
+    /// The one who asks is done waiting: a caller whose time is up, or a
+    /// cancelled call about to be aborted. Writing waits its turn behind
+    /// whatever is being written, and a rust-analyzer in a long turn of its
+    /// main loop takes nothing in meanwhile, so without a limit the asker
+    /// would be held for that long. A notification this small is either still
+    /// to be written or in the write buffer whole when the limit cuts in, so
+    /// the stream stays in step.
+    async fn send_cancel_requests(&self, lsp_ids: &[u64]) {
+        let cancelling = async {
+            for id in lsp_ids {
+                let params = json!({ "id": id });
+                if let Err(e) = self
+                    .send_notification("$/cancelRequest", Some(params))
+                    .await
+                {
+                    debug!("Failed to send $/cancelRequest for {}: {}", id, e);
                 }
-                Err(WriteFailure::StoppedReading)
             }
+        };
+        let limit = Duration::from_millis(CANCEL_WRITE_LIMIT_MILLIS);
+        if tokio::time::timeout(limit, cancelling).await.is_err() {
+            debug!(
+                "$/cancelRequest for {:?} could not be written within {:?}",
+                lsp_ids, limit
+            );
         }
     }
 
@@ -493,22 +464,27 @@ impl RustAnalyzerClient {
             },
         );
 
-        match self.write_message(&message, deadline).await {
-            Ok(()) => {}
-            Err(failure) => {
+        // Send under the stdin lock so concurrent senders don't interleave headers/bodies.
+        {
+            let mut stdin_lock = self.stdin.lock().await;
+            let Some(stdin) = stdin_lock.as_mut() else {
                 self.pending_requests.take(id);
-                return Err(match failure {
-                    WriteFailure::NoStdin => LspError::Transport("no stdin available".to_string()),
-                    WriteFailure::TimedOut => LspError::Timeout(method.to_string()),
-                    WriteFailure::StoppedReading => stopped_reading(),
-                    // Writing to a rust-analyzer that just exited fails before
-                    // the monitor task has noticed the exit; say that it
-                    // exited, and why, rather than "broken pipe".
-                    WriteFailure::Io(_) if self.exited_within(EXIT_VERDICT_GRACE).await => {
-                        self.died_error()
-                    }
-                    WriteFailure::Io(e) => LspError::Transport(format!("write: {}", e)),
-                });
+                return Err(LspError::Transport("no stdin available".to_string()));
+            };
+            let written = match stdin.write_all(message.as_bytes()).await {
+                Ok(()) => stdin.flush().await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = written {
+                drop(stdin_lock);
+                self.pending_requests.take(id);
+                // Writing to a rust-analyzer that just exited fails before the
+                // monitor task has noticed the exit; say that it exited, and
+                // why, rather than "broken pipe".
+                if self.exited_within(EXIT_VERDICT_GRACE).await {
+                    return Err(self.died_error());
+                }
+                return Err(LspError::Transport(format!("write: {}", e)));
             }
         }
 
@@ -521,20 +497,7 @@ impl RustAnalyzerClient {
                 // Nobody waits for the answer any more; without this
                 // rust-analyzer works it out all the same, and the caller's
                 // next try is queued behind it.
-                // Within a limit of its own: the caller's time is up, and a
-                // rust-analyzer that has stopped reading takes no more writes.
-                // A notification this small is either still to be written or
-                // in the write buffer whole when the limit cuts in, so the
-                // stream stays in step.
-                let params = json!({ "id": id });
-                let cancel = self.send_notification("$/cancelRequest", Some(params));
-                match tokio::time::timeout(Duration::from_millis(CANCEL_WRITE_LIMIT_MILLIS), cancel)
-                    .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => debug!("Failed to send $/cancelRequest for {}: {}", id, e),
-                    Err(_) => debug!("$/cancelRequest for {} could not be written in time", id),
-                }
+                self.send_cancel_requests(&[id]).await;
                 Err(LspError::Timeout(method.to_string()))
             }
         }
@@ -559,16 +522,14 @@ impl RustAnalyzerClient {
             mcp_request_id
         );
 
+        // Let the waiting handlers go first; telling rust-analyzer comes
+        // second and may not get through in time.
+        let mut lsp_ids = Vec::with_capacity(entries.len());
         for (lsp_id, entry) in entries {
             let _ = entry.sender.send(Err(LspError::Cancelled));
-            let params = json!({ "id": lsp_id });
-            if let Err(e) = self
-                .send_notification("$/cancelRequest", Some(params))
-                .await
-            {
-                warn!("Failed to send $/cancelRequest for {}: {}", lsp_id, e);
-            }
+            lsp_ids.push(lsp_id);
         }
+        self.send_cancel_requests(&lsp_ids).await;
     }
 
     async fn initialize(&self) -> Result<()> {
@@ -1096,6 +1057,36 @@ mod tests {
             }),
             &client.progress,
             &client.flycheck,
+        );
+    }
+
+    /// A cancelled call is aborted only after rust-analyzer was told, and the
+    /// telling waits its turn to write; the way in can be taken for long.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_call_is_let_go_though_nothing_can_be_written_just_now() {
+        let client = RustAnalyzerClient::new(PathBuf::from("."), Arc::new(Value::Null));
+        let (tx, rx) = oneshot::channel();
+        client.pending_requests.insert(
+            7,
+            PendingEntry {
+                method: "textDocument/hover".to_string(),
+                sender: tx,
+                mcp_request_id: Some("n:1".to_string()),
+            },
+        );
+        // Someone else is writing, and does not get through.
+        let _writing = client.stdin.lock().await;
+
+        let cancelled =
+            tokio::time::timeout(Duration::from_secs(30), client.cancel_mcp("n:1")).await;
+
+        assert!(
+            cancelled.is_ok(),
+            "cancelling waited for its turn to write for as long as that took"
+        );
+        assert!(
+            matches!(rx.await, Ok(Err(LspError::Cancelled))),
+            "the waiting handler was not told that its request is cancelled"
         );
     }
 

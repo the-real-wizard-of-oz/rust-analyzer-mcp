@@ -190,9 +190,11 @@ Both are whole seconds and capped at one week. Shutting a rust-analyzer down on
 `set_workspace` or `remove_workspace` has its own limit: it gets 5 seconds to answer before
 the process is killed.
 
-Writing to rust-analyzer falls under the request timeout as well. A message that cannot be
-written within it means rust-analyzer has stopped reading its input; the call fails saying so,
-that rust-analyzer is killed, and the next call starts a new one.
+Writing a message to rust-analyzer has no limit of its own. rust-analyzer takes nothing in
+during a long turn of its main loop, so a write that waits is no sign of a dead process, and
+the call waits with it. Two things do not wait: telling rust-analyzer to stop working on a
+request that timed out or was cancelled is given one second, and a shutdown reaches the kill
+after its 5 seconds whatever could be written.
 
 ### Claude Desktop Configuration
 
