@@ -18,7 +18,7 @@ Written in Rust for optimal performance and native integration.
    rust-analyzer --version
    ```
 
-2. **Rust**: Version 1.70 or higher with Cargo
+2. **Rust**: a current stable toolchain with Cargo (built and tested with 1.99)
 3. **A Rust project**: The server works best with a valid Rust workspace (containing `Cargo.toml`)
 
 ## Why Rust?
@@ -34,21 +34,27 @@ This Rust implementation offers several advantages over alternative implementati
 
 ## Installation
 
-### From crates.io (Recommended)
+This is a fork of [zeenix/rust-analyzer-mcp](https://github.com/zeenix/rust-analyzer-mcp). The
+`rust-analyzer-mcp` package on crates.io is that original project, a different code base with
+other tools, so `cargo install rust-analyzer-mcp` does not install what this document describes.
 
-Install directly from crates.io:
+### With cargo, from this repository
+
 ```bash
-cargo install rust-analyzer-mcp
+cargo install --locked --git https://github.com/the-real-wizard-of-oz/rust-analyzer-mcp --branch better-mcp-series rust-analyzer-mcp
 ```
 
-The binary will be installed to your Cargo bin directory (usually `~/.cargo/bin/rust-analyzer-mcp`).
+Pass `--rev <commit>` instead of `--branch` to pin a revision. The binary is installed to your
+Cargo bin directory (usually `~/.cargo/bin/rust-analyzer-mcp`); `rust-analyzer-mcp --version`
+prints the version it was built from.
 
 ### From Source
 
 1. Clone the repository:
    ```bash
-   git clone https://github.com/zeenix/rust-analyzer-mcp.git
+   git clone https://github.com/the-real-wizard-of-oz/rust-analyzer-mcp.git
    cd rust-analyzer-mcp
+   git switch better-mcp-series
    ```
 
 2. Build the project:
@@ -86,9 +92,9 @@ Add an MCP server configuration to one of these locations:
 }
 ```
 
-**Note:** If you installed from crates.io, the command will be in your PATH. If you built from
-source, use the full path to the binary. You can also configure servers using Claude Code's CLI
-wizard too.
+**Note:** If you installed with `cargo install`, the command will be in your PATH. If you built
+from source, use the full path to the binary. You can also configure servers using Claude Code's
+CLI wizard too.
 
 ### Command Line and rust-analyzer Settings
 
@@ -98,14 +104,17 @@ rust-analyzer-mcp [OPTIONS] [--] [WORKSPACE]
 
 `WORKSPACE` is the workspace root and defaults to the current directory. An option the server
 does not know, or a second workspace, is an error (exit status 2); nothing is taken for a path
-by accident. Write `--` before a path that starts with a dash.
+by accident. Write `--` before a path that starts with a dash. A value is never taken from the
+next option either: `--features --all-features` is an error, a value that starts with a dash
+has to be written as `--config=KEY=VALUE`, and an option that takes no value refuses one
+(`--all-features=false`).
 
 | Option | Meaning |
 |---|---|
 | `--features <LIST>` | Cargo features to analyse and check with, comma- or space-separated; may be repeated. Code behind a feature that is not enabled is not part of the crate for rust-analyzer; a hover there answers nothing. |
 | `--all-features` | Every cargo feature. Cannot be combined with the two other feature options. |
 | `--no-default-features` | Leave the manifest's default features out. |
-| `--config <KEY=VALUE>` | Set any rust-analyzer setting by its dotted name, as in rust-analyzer's own documentation without the `rust-analyzer.` prefix. `VALUE` is read as JSON, or taken for a string if it is not JSON. May be repeated; a later one wins over an earlier one, and over the feature options. |
+| `--config <KEY=VALUE>` | Set any rust-analyzer setting by its dotted name, as in rust-analyzer's own documentation; the `rust-analyzer.` prefix an editor's settings file puts in front may be left on or off. `VALUE` is read as JSON, or taken for a string if it is not JSON. May be repeated; a later one wins over an earlier one, and over the feature options. |
 | `-V`, `--version` | Print the version and exit. |
 | `-h`, `--help` | Print help and exit. |
 
@@ -173,8 +182,12 @@ in milliseconds.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `RUST_ANALYZER_MCP_REQUEST_TIMEOUT_SECS` | `120` | Timeout of a single LSP request, and the longest a diagnostics call waits for its cargo check. |
+| `RUST_ANALYZER_MCP_REQUEST_TIMEOUT_SECS` | `120` | Longest one request to rust-analyzer may take, the times it is asked again after "content modified" included, and the longest a diagnostics call waits for its cargo check. A request that runs out of time is cancelled in rust-analyzer. |
 | `RUST_ANALYZER_MCP_WORKSPACE_LOAD_WAIT_SECS` | `120` | Longest a tool call waits for the workspace to load. `0` turns the wait off: tools answer from whatever is loaded. |
+
+Both are whole seconds and capped at one week. Shutting a rust-analyzer down on
+`set_workspace` or `remove_workspace` has its own limit: it gets 5 seconds to answer before
+the process is killed.
 
 ### Claude Desktop Configuration
 
@@ -190,7 +203,7 @@ Add this to your Claude Desktop configuration (`claude_desktop_config.json`):
 }
 ```
 
-**Note:** If installed from crates.io, the command will be in your PATH. For Claude Desktop, you
+**Note:** If installed with `cargo install`, the command will be in your PATH. For Claude Desktop, you
 may want to specify a `cwd` parameter if you want to analyze a specific project by default.
 
 ### Other MCP Clients
@@ -217,6 +230,10 @@ snippets by default; pass `include_snippets: false` to skip the read.
 
 In a multi-workspace setup every tool accepts an optional `workspace_id` argument
 (see [Workspace Management](#workspace-management) below).
+
+Wherever a tool takes a file path it accepts a path relative to the workspace root, an absolute
+path, or a `file:` URI, which is how tool results name files. A `file:` URI that names no local
+path (one with a host part) is refused.
 
 ### Diagnostics & hover
 
@@ -277,7 +294,9 @@ worth deciding (see [Command Line and rust-analyzer Settings](#command-line-and-
   full subtrees. Output: `{ symbols, total_top_level, returned, verbose, next_cursor? }`.
 - **`get_type_by_name`** — Look up a type by name path without a position. Accepts
   `"Calculator"`, `"crate::auth::User"`, `"serde_json::Value"`. Returns up to 10 candidates plus
-  a `primary` block (hover + type_definition) for the best match.
+  a `primary` block (hover + type_definition) for the first match. A part of it that could not
+  be answered is `null` and named in its `errors`; when the match's file could not be opened
+  the block holds only `location` and `errors.open`.
 
 ### Composite tools (one-shot)
 
@@ -313,8 +332,11 @@ worth deciding (see [Command Line and rust-analyzer Settings](#command-line-and-
 - **`code_actions`** — Available quick fixes/refactorings for a range.
 - **`move_file`** — Move a file or directory inside the workspace; rust-analyzer computes the
   `WorkspaceEdit` (fixing up `mod`-decls and `use`-imports), the server applies it on disk and
-  then physically renames the file. Both paths must stay inside the workspace.
-- **`format`** — `rustfmt` via rust-analyzer; returns text edits to apply.
+  then physically renames the file. Both paths must lie inside the workspace once symlinks and
+  `..` are resolved; a destination in a directory that does not exist yet is created there.
+  Edits whose ranges overlap are refused rather than applied.
+- **`format`** — `rustfmt` via rust-analyzer; returns text edits to apply, or `null` when
+  nothing changes. Nothing is written to disk.
 
 ### Runnables (test/bench/run/build/clippy)
 
@@ -376,7 +398,8 @@ workspace keeps the un-prefixed form for backwards compatibility.
 
 - **Concurrency.** Tool calls run in parallel; an in-flight tracker maps MCP request IDs to
   rust-analyzer request IDs. MCP-side `notifications/cancelled` aborts the tool future *and*
-  forwards `$/cancelRequest` to rust-analyzer, freeing the index for other queries.
+  forwards `$/cancelRequest` to rust-analyzer, freeing the index for other queries. A request
+  that runs out of time is cancelled in rust-analyzer the same way.
 - **Misses versus refusals.** `null` (or an empty list) from a lookup tool means rust-analyzer
   found nothing at that position. Everything that is no statement about the code fails the
   call instead: a request rust-analyzer abandoned because the code changed underneath it
@@ -385,11 +408,12 @@ workspace keeps the un-prefixed form for backwards compatibility.
   it refuses (an invalid new name, a symbol that cannot be renamed) and return `null` only
   when there is no symbol at the position.
 - **Subprocess auto-restart.** If rust-analyzer crashes mid-session the server detects the
-  exit, respawns the subprocess, re-applies the workspace-init handshake, and re-opens the
-  documents that were open at crash time. A call that rust-analyzer's exit cost its answer
-  fails with `rust-analyzer process exited`, followed by the exit status and the last lines
-  rust-analyzer wrote to stderr — also when it cannot be started at all. The same lines go to
-  the server's log at `info` level.
+  exit and, on the next tool call, starts a new one and repeats the handshake; documents are
+  opened again as tools ask for them, and the workspace loads anew. After three restarts
+  within a minute further calls fail instead. A call that rust-analyzer's exit cost its answer
+  fails with `rust-analyzer process exited`, followed by the exit status, the panic message if
+  it reported one, and the last lines it wrote to stderr — also when it cannot be started at
+  all. Its stderr goes to the server's log at `info` level.
 - **External-edit sync.** When a tool is called for a file that has changed on disk (e.g.
   edited via the host's filesystem tools), the server forwards `textDocument/didChange` so
   rust-analyzer sees the new content. `diagnostics` and `workspace_diagnostics` go further and
@@ -405,9 +429,10 @@ workspace keeps the un-prefixed form for backwards compatibility.
 - **Cargo-metadata cache.** Each workspace caches `cargo metadata` for 30 s, keyed on the
   mtimes of `Cargo.toml` and `Cargo.lock`; manual invalidation on `set_workspace` and
   shutdown. Resource reads (`workspace://crates`, per-crate manifests) hit this cache.
-- **Concurrent-safe daemon.** Spawn locking ensures the server's `target/<profile>/`
-  binary matches the running process — solves the "fixed code, daemon still spawns the old
-  binary" surprise during local development.
+- **Test daemon.** The integration tests share one daemon per project type, which runs the
+  server binary of its own build profile. Its socket is named after the workspace and that
+  binary (path, modification time, size), so a rebuild is tested against a daemon running the
+  new build, never against one left over from the previous run.
 
 ## Usage Examples
 
@@ -452,8 +477,16 @@ Here are some example prompts you can use with Claude when this MCP server is co
 rust-analyzer-mcp/
 ├── src/
 │   ├── main.rs              # Binary entry point
+│   ├── cli.rs               # command-line options
+│   ├── settings.rs          # rust-analyzer settings built from the command line
+│   ├── config.rs            # timeouts and limits, with their environment variables
+│   ├── uri.rs               # paths <-> file: URIs
+│   ├── position.rs          # LSP positions (UTF-16 columns) -> byte offsets
 │   ├── lsp/                 # rust-analyzer subprocess + LSP client
-│   │   ├── client.rs        # capabilities, initialize handshake, didOpen/didChange
+│   │   ├── client.rs        # capabilities, initialize handshake, didOpen/didChange, requests
+│   │   ├── connection.rs    # reader tasks, pending requests, process monitor
+│   │   ├── checks.rs        # cargo checks on behalf of diagnostics calls
+│   │   ├── error.rs         # LSP errors and which of them mean "nothing here"
 │   │   └── handlers.rs      # one thin wrapper per LSP method
 │   ├── mcp/                 # MCP server logic
 │   │   ├── server.rs        # request dispatch, in-flight tracker, cancellation
@@ -530,7 +563,7 @@ cargo run --release
 - Ensure your Rust project compiles successfully
 
 ### Build issues
-- Make sure you have Rust 1.70+ installed: `rustc --version`
+- Make sure you have a current stable Rust installed: `rustc --version`
 - Try `cargo clean` and rebuild if you encounter dependency issues
 
 ### Performance
@@ -583,8 +616,8 @@ registry. Contributions welcome for:
 - More configuration knobs (snippet context lines per workspace, additional `cargo` subcommand
   whitelist entries) via CLI args or a config file.
 - Property-based and stress tests for the new composite tools.
-- Better triage of crash recovery (the current restart re-opens documents but doesn't
-  re-prime cachePriming progress).
+- Better triage of crash recovery (after a restart the workspace loads anew and every
+  document is opened again only when a tool next asks for it).
 
 ### Development Guidelines
 
