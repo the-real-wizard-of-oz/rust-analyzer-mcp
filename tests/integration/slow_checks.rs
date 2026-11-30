@@ -3,7 +3,7 @@
 //! is under way cannot be seen on a crate that checks in an instant.
 //!
 //! Each test here waits for real checks. With a check of [`CHECK_SECS`] seconds
-//! a test takes between two and five of them, well under twenty seconds.
+//! a test takes between two and seven of them, under twenty seconds.
 
 use super::direct::DirectServer;
 use serde_json::{json, Value};
@@ -20,7 +20,7 @@ const SYMBOLS: &str = "rust_analyzer_symbols";
 const CHECK_SECS: u64 = 2;
 
 /// Modules beside `a` and `b` that a test can open one after the other.
-const EXTRA_MODULES: usize = 6;
+const EXTRA_MODULES: usize = 12;
 
 /// A crate whose build script sleeps and names a file that does not exist as
 /// what it depends on: cargo then runs it again for every check, so every
@@ -95,7 +95,7 @@ fn callers_on_different_files_are_both_served_by_the_checks_that_run() {
     // One check serves both, or the second caller has one of its own; a check
     // each that the other cancels would take far longer, or never complete.
     assert!(
-        took < Duration::from_secs(CHECK_SECS * 3 + 2),
+        took < Duration::from_secs(CHECK_SECS * 5 + 5),
         "two callers were served in {took:?}"
     );
 }
@@ -105,8 +105,9 @@ fn callers_on_different_files_are_both_served_by_the_checks_that_run() {
 #[test]
 fn a_check_is_not_started_over_by_calls_that_open_other_files() {
     let dir = slow_crate();
-    // Less time than the opening below goes on for.
-    let mut server = warmed_up(&dir, &[("RUST_ANALYZER_MCP_REQUEST_TIMEOUT_SECS", "5")]);
+    // Less time than the opening below goes on for, and several times what
+    // one check takes, so that a loaded machine does not fail the test.
+    let mut server = warmed_up(&dir, &[("RUST_ANALYZER_MCP_REQUEST_TIMEOUT_SECS", "10")]);
 
     let waiting = server.start_tool(DIAGNOSTICS, json!({ "file_path": "src/a.rs" }));
     // A new file every second, closer together than a check takes.

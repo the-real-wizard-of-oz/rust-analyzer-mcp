@@ -178,7 +178,6 @@ impl Undone {
 /// link to whatever else shares the file, which may lie outside the workspace.
 /// A rename swaps the whole content at once and leaves other links alone.
 fn replace_file(path: &Path, content: &str) -> std::io::Result<()> {
-    use std::io::Write;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
@@ -190,19 +189,39 @@ fn replace_file(path: &Path, content: &str) -> std::io::Result<()> {
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
+    replace_file_through(path, &beside, content)
+}
+
+/// [`replace_file`], with the file beside `path` named by the caller.
+fn replace_file_through(path: &Path, beside: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let mode = std::fs::metadata(path)?.permissions();
+    // A rename needs no leave of the file it replaces, so without this a file
+    // marked read-only would be rewritten, which writing into it never did.
+    if mode.readonly() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the file is read-only",
+        ));
+    }
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Until it has the mode of the file it replaces, nobody else reads it.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    // A name already taken is someone else's file: it fails here, before
+    // there is anything of ours to clear away.
+    let mut file = options.open(beside)?;
+
     let replaced = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&beside)?;
         file.write_all(content.as_bytes())?;
-        // The file takes the place of one that had a mode of its own.
-        file.set_permissions(std::fs::metadata(path)?.permissions())?;
-        drop(file);
-        std::fs::rename(&beside, path)
+        file.set_permissions(mode)?;
+        std::fs::rename(beside, path)
     })();
     if replaced.is_err() {
-        let _ = std::fs::remove_file(&beside);
+        let _ = std::fs::remove_file(beside);
     }
     replaced
 }
@@ -956,6 +975,36 @@ mod tests {
             fs::metadata(&file).unwrap().permissions().mode() & 0o777,
             0o640
         );
+    }
+
+    #[test]
+    fn a_file_marked_read_only_is_not_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("first.rs");
+        fs::write(&file, "mod foo;\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+        let edit = json!({ "documentChanges": [replace_first_three(&file, 0..1, "pub")] });
+
+        let refused = apply_workspace_edit(&edit, dir.path());
+
+        assert!(refused.is_err(), "a read-only file was replaced");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "mod foo;\n");
+    }
+
+    #[test]
+    fn a_file_that_already_has_the_temporary_name_is_neither_used_nor_removed() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("first.rs");
+        let beside = dir.path().join(".first.rs.taken.tmp");
+        fs::write(&file, "mod foo;\n").unwrap();
+        fs::write(&beside, "someone else's\n").unwrap();
+
+        let refused = replace_file_through(&file, &beside, "pub foo;\n");
+
+        assert!(refused.is_err());
+        assert_eq!(fs::read_to_string(&beside).unwrap(), "someone else's\n");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "mod foo;\n");
     }
 
     #[test]

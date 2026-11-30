@@ -62,6 +62,15 @@
 //! - A workspace reported as loaded is still loaded when a request goes out;
 //!   the report of a new load may be on its way. Late: the check is ended by
 //!   that load, and the report says the workspace was loading.
+//!
+//! # What a report on one file does not cover
+//!
+//! A report on one file is marked incomplete when that file changed or was
+//! closed during the call, not when another file did: another caller at work
+//! elsewhere would otherwise keep every report from ever being complete. A
+//! change to another file of the same crate can still change what the compiler
+//! says about this one; the report then describes the crate as the check saw
+//! it. A report on the whole workspace is marked incomplete by any change.
 
 use anyhow::Result;
 use serde_json::{json, Value};

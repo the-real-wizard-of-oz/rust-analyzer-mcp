@@ -371,7 +371,8 @@ worth deciding (see [Command Line and rust-analyzer Settings](#command-line-and-
   If a later step fails (an edited file cannot be written, the rename is refused), the files
   already written are put back and the directories created for the move are removed; the
   error says "Nothing was changed", or names what could not be put back. An edited file is
-  replaced whole, not written into. rust-analyzer works out edits only for a rename within
+  replaced whole, not written into; a file marked read-only is not edited, and the move fails.
+  A replaced file keeps its mode but not its owner or extended attributes. rust-analyzer works out edits only for a rename within
   one directory: a move into another directory is carried out without any, and the result
   then carries a `note` saying that no reference was updated. Moves run one at a time, and
   where both paths lie is settled again right before anything is written, so that one move
