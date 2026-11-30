@@ -255,7 +255,7 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_rename",
-            "Rename a symbol at a specific position. Nothing is changed on disk: the result is the WorkspaceEdit to apply, or null if there is nothing to rename there. Its `documentChanges` list holds text edits per file (`textDocument.uri` + `edits`, columns in UTF-16 code units) and can also hold file operations: renaming a module yields `{ \"kind\": \"rename\", \"oldUri\", \"newUri\" }` for its file, which must be carried out as well, in list order.",
+            "Rename a symbol at a specific position. Nothing is changed on disk: the result is the WorkspaceEdit to apply, or null when there is no symbol at the position. When rust-analyzer refuses the rename (an invalid new name, a symbol that cannot be renamed) the call fails with its reason. The edit's `documentChanges` list holds text edits per file (`textDocument.uri` + `edits`, columns in UTF-16 code units) and can also hold file operations: renaming a module yields `{ \"kind\": \"rename\", \"oldUri\", \"newUri\" }` for its file, which must be carried out as well, in list order.",
             json!({
                 "type": "object",
                 "properties": {
@@ -269,7 +269,7 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_prepare_rename",
-            "Check whether a symbol at a specific position can be renamed; returns the renameable range or null.",
+            "Check whether a symbol at a specific position can be renamed; returns the renameable range, or null when there is no symbol at the position. A symbol that is there but cannot be renamed fails the call with rust-analyzer's reason.",
             position_schema(),
         ),
         tool(
@@ -385,7 +385,7 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_explore_symbol",
-            "One-shot symbol exploration: in a single round-trip returns hover, definition, type_definition, parent_module, and a sample of up to 5 references for the symbol at the given position. Use this whenever you want to *understand* a symbol — it replaces the typical 4-5 follow-up tool calls. Locations come pre-enriched with source snippets (toggle via include_snippets). The references sample is wrapped as { items, total, shown }; if references take longer than 2 seconds, the rest of the response still returns and `references_timed_out: true` is added.",
+            "One-shot symbol exploration: in a single round-trip returns hover, definition, type_definition, parent_module, and a sample of up to 5 references for the symbol at the given position. Use this whenever you want to *understand* a symbol — it replaces the typical 4-5 follow-up tool calls. Locations come pre-enriched with source snippets (toggle via include_snippets). The references sample is wrapped as { items, total, shown }; if references take longer than 2 seconds, the rest of the response still returns and `references_timed_out: true` is added. A part rust-analyzer failed to answer is null and named in `errors` ({ part: reason }); a null part that is not listed there means nothing was found.",
             position_schema(),
         ),
         tool(
@@ -418,7 +418,7 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_get_type_by_name",
-            "Look up a type or item by its name path without needing a file/position. Accepts a `name` like \"Calculator\" or \"crate::auth::User\" or \"serde_json::Value\". Resolves via workspace_symbol on the last segment, filters to entries whose container matches the path prefix, then runs hover + type_definition on the first match. Returns { matches: [...up to 10 candidates], total, shown, primary?: { hover, type_definition, location } }. The `primary` block is omitted when no match is found. Useful for code generation: \"can I use X, what methods does it have?\" without already knowing where it's defined.",
+            "Look up a type or item by its name path without needing a file/position. Accepts a `name` like \"Calculator\" or \"crate::auth::User\" or \"serde_json::Value\". Resolves via workspace_symbol on the last segment, filters to entries whose container matches the path prefix, then runs hover + type_definition on the first match. Returns { matches: [...up to 10 candidates], total, shown, primary?: { hover, type_definition, location, errors? } }. The `primary` block is omitted when no match is found; a part of it that rust-analyzer failed to answer is null and named in its `errors`. Useful for code generation: \"can I use X, what methods does it have?\" without already knowing where it's defined.",
             json!({
                 "type": "object",
                 "properties": {
@@ -432,7 +432,7 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_impact",
-            "Estimate the blast radius of changing the symbol at the given position. In a single round-trip aggregates four buckets: `references` (textual usages), `callers` (semantic incoming calls), `implementors` (type-hierarchy subtypes — for traits, who implements them), and `tests` (related test items). Each bucket has shape { items, total, shown, timed_out? }; items are capped at 10 per bucket but `total` reflects the full count. Per-bucket 2 s timeouts ensure one slow workspace-wide search can't block the others. Use this before any non-trivial refactor.",
+            "Estimate the blast radius of changing the symbol at the given position. In a single round-trip aggregates four buckets: `references` (textual usages), `callers` (semantic incoming calls), `implementors` (type-hierarchy subtypes — for traits, who implements them), and `tests` (related test items). Each bucket has shape { items, total, shown, timed_out?, error? }; items are capped at 10 per bucket but `total` reflects the full count. Per-bucket 2 s timeouts ensure one slow workspace-wide search can't block the others. A bucket with `timed_out` or `error` is not a count: its `total` covers only what was found before, so do not read 0 there as \"unused\". Use this before any non-trivial refactor.",
             position_schema(),
         ),
         tool(

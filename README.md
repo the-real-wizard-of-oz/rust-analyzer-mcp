@@ -256,11 +256,13 @@ In a multi-workspace setup every tool accepts an optional `workspace_id` argumen
   parent_module + a sample of up to 5 references for the symbol at a position. Replaces the
   typical 4-5 follow-up tool calls. References sample wraps as `{ items, total, shown }`; if
   references take longer than 2 s, the rest still returns and `references_timed_out: true` is
-  added.
+  added. A part rust-analyzer failed to answer is `null` and named in `errors`.
 - **`impact`** — Blast-radius estimate before a refactor. Aggregates four buckets:
   `references` (textual usages), `callers` (semantic incoming calls), `implementors` (trait
   subtypes), `tests` (related test items, each with ready-to-run `cargo_args`). Per-bucket 2 s
-  timeout and 10-item sample; `total` reflects the full count.
+  timeout and 10-item sample; `total` reflects the full count. A bucket that ran out of time
+  or whose request failed carries `timed_out: true` or `error`, and its `total` is then not a
+  count.
 
 ### Hierarchy
 
@@ -274,10 +276,11 @@ In a multi-workspace setup every tool accepts an optional `workspace_id` argumen
 
 ### Refactoring & edits
 
-- **`rename`** — Rename a symbol; returns a `WorkspaceEdit` to apply. Renaming a module also
-  returns the rename of its file, after the text edits that go with it.
-- **`prepare_rename`** — Check whether a symbol is renameable; returns the renameable range or
-  null.
+- **`rename`** — Rename a symbol; returns a `WorkspaceEdit` to apply, `null` when there is no
+  symbol at the position, and fails with rust-analyzer's reason when it refuses the rename.
+  Renaming a module also returns the rename of its file, after the text edits that go with it.
+- **`prepare_rename`** — Check whether a symbol is renameable; returns the renameable range,
+  or `null` when there is no symbol at the position.
 - **`code_actions`** — Available quick fixes/refactorings for a range.
 - **`move_file`** — Move a file or directory inside the workspace; rust-analyzer computes the
   `WorkspaceEdit` (fixing up `mod`-decls and `use`-imports), the server applies it on disk and
@@ -345,6 +348,13 @@ workspace keeps the un-prefixed form for backwards compatibility.
 - **Concurrency.** Tool calls run in parallel; an in-flight tracker maps MCP request IDs to
   rust-analyzer request IDs. MCP-side `notifications/cancelled` aborts the tool future *and*
   forwards `$/cancelRequest` to rust-analyzer, freeing the index for other queries.
+- **Misses versus refusals.** `null` (or an empty list) from a lookup tool means rust-analyzer
+  found nothing at that position. Everything that is no statement about the code fails the
+  call instead: a request rust-analyzer abandoned because the code changed underneath it
+  (asked again up to three times first), cancelled, failed or panicked on, and a workspace
+  that is still loading. `rename` and `prepare_rename` fail with rust-analyzer's reason when
+  it refuses (an invalid new name, a symbol that cannot be renamed) and return `null` only
+  when there is no symbol at the position.
 - **Subprocess auto-restart.** If rust-analyzer crashes mid-session the server detects the
   exit, respawns the subprocess, re-applies the workspace-init handshake, and re-opens the
   documents that were open at crash time.

@@ -5,8 +5,8 @@ use tracing::debug;
 use super::{client::RustAnalyzerClient, error::LspError};
 
 /// Coerce an `LspError` to `Ok(null)` when the predicate matches (used to
-/// turn "no symbol here" / "index not ready" into a lookup miss the LLM can
-/// recognize), otherwise propagate the error.
+/// turn "no symbol here" into a lookup miss the LLM can recognize), otherwise
+/// propagate the error.
 fn coerce_null<F>(res: std::result::Result<Value, LspError>, treat_as_null: F) -> Result<Value>
 where
     F: Fn(&LspError) -> bool,
@@ -28,10 +28,21 @@ fn strict(res: std::result::Result<Value, LspError>) -> Result<Value> {
     res.map_err(anyhow::Error::new)
 }
 
-/// Rename-style coercion: also treats `InvalidParams` as a miss because
-/// rust-analyzer reports "no renamable symbol" via -32602 instead of null.
+/// Rename-style coercion: rust-analyzer reports "no renamable symbol here" via
+/// -32602 instead of null, which is a miss. Its other refusals of a rename
+/// come with the same code and are passed on in its own words: an invalid new
+/// name or a symbol that cannot be renamed is something the caller can act on.
 fn rename_lookup_to_null(res: std::result::Result<Value, LspError>) -> Result<Value> {
-    coerce_null(res, LspError::is_no_rename_target)
+    match res {
+        Err(LspError::InvalidParams(reason))
+            if !LspError::InvalidParams(reason.clone()).is_no_rename_target() =>
+        {
+            Err(anyhow::anyhow!(
+                "rust-analyzer refused the rename: {reason}"
+            ))
+        }
+        other => coerce_null(other, LspError::is_no_rename_target),
+    }
 }
 
 impl RustAnalyzerClient {

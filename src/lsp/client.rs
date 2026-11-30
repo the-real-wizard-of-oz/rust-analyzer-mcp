@@ -19,7 +19,7 @@ use tokio::{
 use tracing::{debug, info, warn};
 
 use crate::{
-    config::{request_timeout, QUIESCENT_TOKEN},
+    config::{request_timeout, QUIESCENT_TOKEN, REQUEST_ATTEMPTS},
     lsp::{
         connection::{PendingEntry, PendingRequests, PendingTracker, ProgressMap, SharedStdin},
         error::LspError,
@@ -263,7 +263,36 @@ impl RustAnalyzerClient {
         Ok(())
     }
 
+    /// Ask rust-analyzer something and wait for its answer.
+    ///
+    /// rust-analyzer abandons a request whose analysis is superseded while it
+    /// works on it ("content modified"), and every `didChange` this server
+    /// sends — for any tool call, on any file — can do that to a request in
+    /// flight. It means "ask again", so that is done here, for every caller.
     pub(super) async fn send_request(
+        &self,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<Value, LspError> {
+        let mut attempt = 1;
+        loop {
+            match self.send_request_once(method, params.clone()).await {
+                Err(LspError::ContentModified { .. }) if attempt < REQUEST_ATTEMPTS => {
+                    info!(
+                        "rust-analyzer abandoned {} (content modified), asking again ({}/{})",
+                        method, attempt, REQUEST_ATTEMPTS
+                    );
+                    attempt += 1;
+                }
+                Err(LspError::ContentModified { .. }) => {
+                    return Err(LspError::ContentModified { attempts: attempt });
+                }
+                answer => return answer,
+            }
+        }
+    }
+
+    async fn send_request_once(
         &self,
         method: &str,
         params: Option<Value>,

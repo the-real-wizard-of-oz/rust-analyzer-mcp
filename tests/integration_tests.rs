@@ -9,6 +9,7 @@ mod integration {
     mod ipc_retry;
     mod mcp_server_test;
     mod readiness;
+    mod refusals;
     mod rename_file_operations;
     mod restart;
     mod resync;

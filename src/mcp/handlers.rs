@@ -510,17 +510,26 @@ async fn handle_explore_symbol(
         tokio::time::timeout(refs_timeout, client.references(&uri, line, ch)),
     );
 
-    // Treat a per-sub-call LSP error as null — explore_symbol is best-effort
-    // and one failure shouldn't poison the rest. Real errors are still logged
-    // by the LSP layer.
-    let hover = hover_res.unwrap_or(Value::Null);
-    let definition = maybe_enrich_locations(def_res.unwrap_or(Value::Null), snippet_opts);
-    let type_definition = maybe_enrich_locations(type_def_res.unwrap_or(Value::Null), snippet_opts);
-    let parent_module = maybe_enrich_locations(parent_res.unwrap_or(Value::Null), snippet_opts);
+    // One failed part must not cost the caller the others, so a part that
+    // failed is left `null` — and named under `errors`, because on its own that
+    // `null` would read as "rust-analyzer found nothing". A part that really
+    // found nothing arrives here as `Ok(null)` and is not listed.
+    let mut errors = serde_json::Map::new();
+    let mut part = |name: &str, res: Result<Value>| match res {
+        Ok(value) => value,
+        Err(e) => {
+            errors.insert(name.to_string(), json!(e.to_string()));
+            Value::Null
+        }
+    };
+    let hover = part("hover", hover_res);
+    let definition = maybe_enrich_locations(part("definition", def_res), snippet_opts);
+    let type_definition =
+        maybe_enrich_locations(part("type_definition", type_def_res), snippet_opts);
+    let parent_module = maybe_enrich_locations(part("parent_module", parent_res), snippet_opts);
 
     let (refs_value, refs_timed_out) = match refs_res {
-        Ok(Ok(v)) => (v, false),
-        Ok(Err(_)) => (Value::Null, false),
+        Ok(res) => (part("references_sample", res), false),
         Err(_) => (Value::Null, true),
     };
 
@@ -534,10 +543,12 @@ async fn handle_explore_symbol(
         "parent_module": parent_module,
         "references_sample": references_sample,
     });
+    let fields = out.as_object_mut().expect("just constructed");
     if refs_timed_out {
-        out.as_object_mut()
-            .expect("just constructed")
-            .insert("references_timed_out".to_string(), json!(true));
+        fields.insert("references_timed_out".to_string(), json!(true));
+    }
+    if !errors.is_empty() {
+        fields.insert("errors".to_string(), Value::Object(errors));
     }
     wrap(out)
 }
@@ -655,8 +666,8 @@ fn symbol_matches_path(symbol: &Value, path_parts: &[&str]) -> bool {
 }
 
 /// Open the document for the first match's location and run hover +
-/// type_definition concurrently. Per-sub-call errors degrade to null so a
-/// single failure doesn't poison the primary block.
+/// type_definition concurrently. A sub-call that fails does not cost the
+/// caller the other one.
 async fn primary_detail(
     ws: &Arc<WorkspaceEntry>,
     client: &Arc<RustAnalyzerClient>,
@@ -698,11 +709,25 @@ async fn primary_detail(
         client.type_definition(&opened_uri, line, character),
     );
 
-    json!({
-        "hover": hover_res.unwrap_or(Value::Null),
-        "type_definition": type_def_res.unwrap_or(Value::Null),
+    // As in `handle_explore_symbol`: a part that failed is `null` and named
+    // under `errors`, so it cannot be taken for "nothing known".
+    let mut errors = serde_json::Map::new();
+    let mut part = |name: &str, res: Result<Value>| match res {
+        Ok(value) => value,
+        Err(e) => {
+            errors.insert(name.to_string(), json!(e.to_string()));
+            Value::Null
+        }
+    };
+    let mut detail = json!({
+        "hover": part("hover", hover_res),
+        "type_definition": part("type_definition", type_def_res),
         "location": location.clone(),
-    })
+    });
+    if !errors.is_empty() {
+        detail["errors"] = Value::Object(errors);
+    }
+    detail
 }
 
 /// Move a file or directory inside the workspace, fixing up `mod`-decls and
@@ -950,13 +975,13 @@ async fn handle_impact(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> Resu
         tokio::time::timeout(bucket_timeout, client.related_tests(&uri, line, ch)),
     );
 
-    let prep_call_items = take_prepared_items(&prep_call_res);
-    let prep_type_items = take_prepared_items(&prep_type_res);
+    let prep_call = Prepared::from(prep_call_res);
+    let prep_type = Prepared::from(prep_type_res);
 
     // Stage 2: fan out hierarchy children. A single prepared item is the
     // common case; trait methods with multiple impls return more.
-    let callers_fut = collect_caller_items(&client, &prep_call_items, bucket_timeout);
-    let implementors_fut = collect_subtype_items(&client, &prep_type_items, bucket_timeout);
+    let callers_fut = collect_caller_items(&client, prep_call, bucket_timeout);
+    let implementors_fut = collect_subtype_items(&client, prep_type, bucket_timeout);
     let (callers_collected, implementors_collected) = tokio::join!(callers_fut, implementors_fut);
 
     let references_bucket = bucket_from_locations(refs_res, SAMPLE_SIZE);
@@ -973,35 +998,63 @@ async fn handle_impact(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> Resu
     wrap(maybe_enrich_locations(value, snippet_opts))
 }
 
-/// Pull the array out of a timed `prepareXxx` result. Errors and timeouts
-/// degrade silently to empty — stage 2 just gets nothing to fan out and the
-/// resulting bucket carries `total: 0` (and `timed_out: true` if relevant —
-/// that is set by the bucket helpers based on the same inputs they see).
-fn take_prepared_items(
-    res: &std::result::Result<Result<Value>, tokio::time::error::Elapsed>,
-) -> Vec<Value> {
-    match res {
-        Ok(Ok(Value::Array(items))) => items.clone(),
-        _ => Vec::new(),
+/// What a bucket could not find out. A bucket that ran out of time or whose
+/// request failed has `total: 0` like one that found nothing, so it says which
+/// it was: `timed_out: true`, or `error` with rust-analyzer's reason.
+#[derive(Default)]
+struct BucketGaps {
+    timed_out: bool,
+    error: Option<String>,
+}
+
+impl BucketGaps {
+    fn failed(&mut self, e: &anyhow::Error) {
+        // The first reason is enough to tell the bucket is not a census.
+        self.error.get_or_insert_with(|| e.to_string());
     }
 }
 
-/// Outcome of a per-bucket fan-out: collected items plus a flag telling the
-/// caller whether at least one sub-call ran out of time so we can surface
-/// `timed_out: true` to the LLM.
+/// The outcome of a timed `prepareXxx` call: the items stage 2 fans out over,
+/// and whether there are none because the call timed out or failed.
+struct Prepared {
+    items: Vec<Value>,
+    gaps: BucketGaps,
+}
+
+impl From<std::result::Result<Result<Value>, tokio::time::error::Elapsed>> for Prepared {
+    fn from(res: std::result::Result<Result<Value>, tokio::time::error::Elapsed>) -> Self {
+        let mut gaps = BucketGaps::default();
+        let items = match res {
+            Ok(Ok(Value::Array(items))) => items,
+            Ok(Ok(_)) => Vec::new(),
+            Ok(Err(e)) => {
+                gaps.failed(&e);
+                Vec::new()
+            }
+            Err(_) => {
+                gaps.timed_out = true;
+                Vec::new()
+            }
+        };
+        Prepared { items, gaps }
+    }
+}
+
+/// Outcome of a per-bucket fan-out: collected items plus what could not be
+/// found out along the way.
 struct CollectedBucket {
     items: Vec<Value>,
-    timed_out: bool,
+    gaps: BucketGaps,
 }
 
 async fn collect_caller_items(
     client: &Arc<RustAnalyzerClient>,
-    prepared: &[Value],
+    prepared: Prepared,
     timeout: std::time::Duration,
 ) -> CollectedBucket {
     let mut items = Vec::new();
-    let mut timed_out = false;
-    for item in prepared {
+    let mut gaps = prepared.gaps;
+    for item in &prepared.items {
         match tokio::time::timeout(timeout, client.call_hierarchy_incoming(item)).await {
             Ok(Ok(Value::Array(calls))) => {
                 for call in calls {
@@ -1010,57 +1063,57 @@ async fn collect_caller_items(
                     }
                 }
             }
-            Ok(Ok(_)) | Ok(Err(_)) => {}
-            Err(_) => timed_out = true,
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => gaps.failed(&e),
+            Err(_) => gaps.timed_out = true,
         }
     }
-    CollectedBucket { items, timed_out }
+    CollectedBucket { items, gaps }
 }
 
 async fn collect_subtype_items(
     client: &Arc<RustAnalyzerClient>,
-    prepared: &[Value],
+    prepared: Prepared,
     timeout: std::time::Duration,
 ) -> CollectedBucket {
     let mut items = Vec::new();
-    let mut timed_out = false;
-    for item in prepared {
+    let mut gaps = prepared.gaps;
+    for item in &prepared.items {
         match tokio::time::timeout(timeout, client.type_hierarchy_subtypes(item)).await {
             Ok(Ok(Value::Array(subs))) => items.extend(subs),
-            Ok(Ok(_)) | Ok(Err(_)) => {}
-            Err(_) => timed_out = true,
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => gaps.failed(&e),
+            Err(_) => gaps.timed_out = true,
         }
     }
-    CollectedBucket { items, timed_out }
+    CollectedBucket { items, gaps }
 }
 
 /// Wrap a timed `references`/`related_tests`-style result (Vec<Location>)
-/// into the bucket shape. Errors degrade to total=0; the timeout case is
-/// reflected with `timed_out: true`.
+/// into the bucket shape.
 fn bucket_from_locations(
     res: std::result::Result<Result<Value>, tokio::time::error::Elapsed>,
     sample_size: usize,
 ) -> Value {
-    match res {
-        Ok(Ok(Value::Array(items))) => sample_to_bucket(items, sample_size, false),
-        Ok(Ok(_)) | Ok(Err(_)) => sample_to_bucket(Vec::new(), sample_size, false),
-        Err(_) => sample_to_bucket(Vec::new(), sample_size, true),
-    }
+    let Prepared { items, gaps } = Prepared::from(res);
+    sample_to_bucket(items, sample_size, gaps)
 }
 
 fn bucket_from_collected(collected: CollectedBucket, sample_size: usize) -> Value {
-    sample_to_bucket(collected.items, sample_size, collected.timed_out)
+    sample_to_bucket(collected.items, sample_size, collected.gaps)
 }
 
-fn sample_to_bucket(items: Vec<Value>, sample_size: usize, timed_out: bool) -> Value {
+fn sample_to_bucket(items: Vec<Value>, sample_size: usize, gaps: BucketGaps) -> Value {
     let total = items.len();
     let shown = total.min(sample_size);
     let sample: Vec<Value> = items.into_iter().take(sample_size).collect();
     let mut out = json!({ "items": sample, "total": total, "shown": shown });
-    if timed_out {
-        out.as_object_mut()
-            .expect("just constructed")
-            .insert("timed_out".to_string(), json!(true));
+    let fields = out.as_object_mut().expect("just constructed");
+    if gaps.timed_out {
+        fields.insert("timed_out".to_string(), json!(true));
+    }
+    if let Some(error) = gaps.error {
+        fields.insert("error".to_string(), json!(error));
     }
     out
 }

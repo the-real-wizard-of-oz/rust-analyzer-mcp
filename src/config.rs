@@ -19,6 +19,10 @@ pub const WORKSPACE_LOAD_WAIT_SECS: u64 = 120;
 /// off, so tools answer from whatever is loaded).
 pub const WORKSPACE_LOAD_WAIT_ENV: &str = "RUST_ANALYZER_MCP_WORKSPACE_LOAD_WAIT_SECS";
 
+/// How often a request is sent before giving up when rust-analyzer keeps
+/// abandoning it because the code changed while it was working on it.
+pub const REQUEST_ATTEMPTS: u32 = 3;
+
 /// Key in the progress map under which rust-analyzer's
 /// `experimental/serverStatus` `quiescent` flag is tracked.
 pub const QUIESCENT_TOKEN: &str = "rust-analyzer-mcp/quiescent";
