@@ -2,6 +2,8 @@ mod integration {
     mod cancellation;
     mod command_line;
     mod diagnostics;
+    mod direct;
+    mod document_symbols;
     mod edit_positions;
     mod handshake;
     mod ipc_retry;

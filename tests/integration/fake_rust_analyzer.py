@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""A scripted stand-in for rust-analyzer, for tests that need rust-analyzer to
+misbehave on cue: stay busy loading, refuse a request, never answer, or exit.
+
+It speaks just enough LSP for the MCP server to start against it. What it does
+beyond that comes from the JSON in $FAKE_RA_SCENARIO:
+
+  quiescent_after_ms  number | null   when to report the workspace as loaded;
+                                      null (default) means never
+  responses           {method: [step, ...]}
+                                      what to do with each request of a method,
+                                      one step per request; the last step repeats.
+                                      A step is one of
+                                        {"result": <json>}
+                                        {"error": {"code": n, "message": "..."}}
+                                        {"hang": true}          never answer
+                                        {"die": {"stderr": "...", "code": n}}
+
+Requests without a scripted step are answered with `null`. Every message
+received, and each status sent, is appended to $FAKE_RA_LOG as one JSON line.
+"""
+import json
+import os
+import sys
+import threading
+
+scenario = json.loads(os.environ.get("FAKE_RA_SCENARIO", "{}"))
+log_path = os.environ.get("FAKE_RA_LOG")
+responses = {m: list(steps) for m, steps in scenario.get("responses", {}).items()}
+write_lock = threading.Lock()
+
+
+def log(entry):
+    if log_path:
+        with open(log_path, "a") as f:
+            f.write(json.dumps(entry) + "\n")
+
+
+def send(message):
+    body = json.dumps(message).encode()
+    with write_lock:
+        sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        sys.stdout.buffer.flush()
+
+
+def send_status(quiescent):
+    log({"sent": "serverStatus", "quiescent": quiescent})
+    send({
+        "jsonrpc": "2.0",
+        "method": "experimental/serverStatus",
+        "params": {"health": "ok", "quiescent": quiescent, "message": None},
+    })
+
+
+def read_message():
+    length = None
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if not line:
+            break
+        if line.lower().startswith(b"content-length:"):
+            length = int(line.split(b":")[1])
+    return json.loads(sys.stdin.buffer.read(length))
+
+
+def next_step(method):
+    steps = responses.get(method)
+    if not steps:
+        return {"result": None}
+    return steps.pop(0) if len(steps) > 1 else steps[0]
+
+
+while True:
+    message = read_message()
+    if message is None:
+        break
+    method = message.get("method")
+    if method is None:
+        continue  # an answer to one of our own requests; none are sent
+    log({"received": method, "params": message.get("params")})
+
+    if "id" not in message:
+        if method == "initialized":
+            send_status(False)
+            delay = scenario.get("quiescent_after_ms")
+            if delay is not None:
+                threading.Timer(delay / 1000.0, send_status, args=(True,)).start()
+        elif method == "exit":
+            break
+        continue
+
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": message["id"], "result": {"capabilities": {}}})
+        continue
+
+    step = next_step(method)
+    if "die" in step:
+        sys.stderr.write(step["die"].get("stderr", ""))
+        sys.stderr.flush()
+        os._exit(step["die"].get("code", 1))
+    if step.get("hang"):
+        continue
+    if "error" in step:
+        send({"jsonrpc": "2.0", "id": message["id"], "error": step["error"]})
+    else:
+        send({"jsonrpc": "2.0", "id": message["id"], "result": step.get("result")})

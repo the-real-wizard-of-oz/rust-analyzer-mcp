@@ -388,7 +388,12 @@ impl RustAnalyzerClient {
                         "dynamicRegistration": false
                     },
                     "references": {},
-                    "documentSymbol": {},
+                    // Without this rust-analyzer answers in the flat shape, whose
+                    // only position is the item's full range: it starts at the doc
+                    // comment or attribute, not at the name, and loses nesting.
+                    "documentSymbol": {
+                        "hierarchicalDocumentSymbolSupport": true
+                    },
                     "codeAction": {
                         "codeActionLiteralSupport": {
                             "codeActionKind": {
