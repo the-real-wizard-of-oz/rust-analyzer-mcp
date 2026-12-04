@@ -90,7 +90,7 @@ fn inject_snippet_opts(schema: &mut Value) {
 // ─── Schema helpers ───────────────────────────────────────────────────────────
 
 fn file_path_prop() -> Value {
-    json!({ "type": "string", "description": "Path to the Rust file" })
+    json!({ "type": "string", "description": "Path to the Rust file: relative to the workspace root, absolute, or a file: URI as tool results give them" })
 }
 
 /// Suffix appended to every line/character description so position-tool callers
@@ -217,12 +217,12 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_format",
-            "Format a Rust file using rust-analyzer",
+            "Format a Rust file using rust-analyzer. Returns the TextEdits to apply, or null when nothing changes; nothing is written to disk. Waits for the workspace to be loaded: asked earlier, rust-analyzer can answer null for a file that does need formatting.",
             file_only_schema(),
         ),
         tool(
             "rust_analyzer_code_actions",
-            "Get available code actions for a range in a Rust file",
+            "Get available code actions for a range in a Rust file. rust-analyzer's own assists and fixes are always on offer. Quick fixes for what the compiler reported (rustc and clippy suggestions) come from the last cargo check: they are on offer for a file after a `rust_analyzer_diagnostics` call on it, and belong to the code as that call found it.",
             range_schema(),
         ),
         tool(
@@ -238,12 +238,12 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_diagnostics",
-            "Get compiler diagnostics (errors, warnings, hints) for a Rust file. Each diagnostic carries the LSP fields plus rust-analyzer extensions: `data.rendered` (the cargo-formatted error block with ASCII pointers — read this first when fixing a bug), `codeDescription.href` (link to the error-index doc page), and `tags` (LSP DiagnosticTag, e.g. [1] for unused code). Fields are null when upstream omits them. Files this server has already opened are re-synced from disk before every tool call, so edits made outside rust-analyzer (Edit tool, git checkout) are reflected, as are changes to files it has never opened.",
+            "Get compiler diagnostics (errors, warnings, hints) for a Rust file as it is on disk now: the call has rust-analyzer run `cargo check` (in the workspace's target directory, for the whole workspace unless the server was started with `--config check.workspace=false`) and waits for it. Returns { file, diagnostics, summary, complete, note? }. Another file changing while the check runs does not make the report incomplete, although it can change what the compiler says about this file; ask again after such a change. `complete: false` means the report may be missing something — the workspace was still loading, the check had not finished or never started, the file changed while it was checked, or the server was started with cargo checks turned off (`--config checkOnSave=false`); `note` says which, and an empty list then does NOT mean the code compiles: ask again, or with checks turned off run cargo check. Each diagnostic carries the LSP fields plus rust-analyzer extensions: `data.rendered` (the cargo-formatted error block with ASCII pointers — read this first when fixing a bug), `codeDescription.href` (link to the error-index doc page), and `tags` (LSP DiagnosticTag, e.g. [1] for unused code). Fields are null when upstream omits them.",
             file_only_schema(),
         ),
         tool(
             "rust_analyzer_workspace_diagnostics",
-            "Get all compiler diagnostics across the entire workspace. Files are paginated (default 50 files per page); the response includes { workspace, files, summary, pagination: { total_files, returned_files, next_cursor? } }. Use cursor for next page, limit to override, or verbose=true for all files (capped at 1000). The `summary` totals always cover the whole workspace, not just the page. Files this server has already opened are re-synced from disk before every tool call, so edits made outside rust-analyzer (Edit tool, git operations, format-on-save in another editor) are reflected. Coverage is still limited to what rust-analyzer has analysed: a file it has never looked at contributes nothing here, so `cargo check` remains the exhaustive answer for a cold workspace.",
+            "Get all compiler diagnostics across the entire workspace as it is on disk now: the call has rust-analyzer run `cargo check` over the whole workspace (in the workspace's target directory) and waits for it, then reports every file the check had something to say about, opened or not. Files are paginated (default 50 files per page); the response includes { workspace, files, summary, pagination: { total_files, returned_files, next_cursor? }, complete, note? }. `complete: false` means the report may be missing something — the workspace was still loading, the check had not finished or never started, or a file was seen to change while it ran; `note` says which, and an empty report then does NOT mean the workspace builds: ask again. A server started with `--config check.workspace=false` has no workspace-wide check to run, and one started with `--config checkOnSave=false` runs no check at all: both always answer `complete: false`. Use cursor for next page, limit to override, or verbose=true for all files (capped at 1000). The `summary` totals always cover the whole workspace, not just the page.",
             json!({
                 "type": "object",
                 "properties": {
@@ -255,7 +255,7 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_rename",
-            "Rename a symbol at a specific position. Returns a WorkspaceEdit with the changes that should be applied.",
+            "Rename a symbol at a specific position. Nothing is changed on disk: the result is the WorkspaceEdit to apply, or null when there is no symbol at the position. When rust-analyzer refuses the rename (an invalid new name, a symbol that cannot be renamed) the call fails with its reason. The edit's `documentChanges` list holds text edits per file (`textDocument.uri` + `edits`, columns in UTF-16 code units) and can also hold file operations: renaming a module yields `{ \"kind\": \"rename\", \"oldUri\", \"newUri\" }` for its file, which must be carried out as well, in list order.",
             json!({
                 "type": "object",
                 "properties": {
@@ -269,7 +269,7 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_prepare_rename",
-            "Check whether a symbol at a specific position can be renamed; returns the renameable range or null.",
+            "Check whether a symbol at a specific position can be renamed; returns the renameable range, or null when there is no symbol at the position. A symbol that is there but cannot be renamed fails the call with rust-analyzer's reason.",
             position_schema(),
         ),
         tool(
@@ -284,7 +284,7 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_workspace_symbol",
-            "Search for symbols across the entire workspace by name (fuzzy match). Returns { symbols, total, returned, next_cursor? }. Default page size is 100; pass cursor (from a previous next_cursor) to fetch the next page, limit to override page size, or verbose=true to retrieve all matches up to a 1000-item cap. Cursors are best-effort opaque indices and may become stale across re-analysis.",
+            "Search the whole workspace for symbols by name and get the position of each one. DISCOVERY, NOT A CENSUS: the query is matched fuzzily (its letters need only appear in order), rust-analyzer scores the matches and answers with only the best ones (128 unless configured otherwise), and it searches its own index rather than the text of the files. So a symbol missing from these results is NOT evidence that it does not exist, `total` counts what rust-analyzer answered with rather than what exists, and unrelated symbols that match on scattered letters are expected. Use it to find a symbol you can name; never to prove one absent, and never to count anything. Returns { symbols, total, returned, next_cursor? }. Default page size is 100; pass cursor (from a previous next_cursor) to fetch the next page, limit to override page size, or verbose=true to retrieve everything rust-analyzer answered with, up to a 1000-item cap. Cursors are best-effort opaque indices and may become stale across re-analysis.",
             json!({
                 "type": "object",
                 "properties": {
@@ -385,7 +385,7 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_explore_symbol",
-            "One-shot symbol exploration: in a single round-trip returns hover, definition, type_definition, parent_module, and a sample of up to 5 references for the symbol at the given position. Use this whenever you want to *understand* a symbol — it replaces the typical 4-5 follow-up tool calls. Locations come pre-enriched with source snippets (toggle via include_snippets). The references sample is wrapped as { items, total, shown }; if references take longer than 2 seconds, the rest of the response still returns and `references_timed_out: true` is added.",
+            "One-shot symbol exploration: in a single round-trip returns hover, definition, type_definition, parent_module, and a sample of up to 5 references for the symbol at the given position. Use this whenever you want to *understand* a symbol — it replaces the typical 4-5 follow-up tool calls. Locations come pre-enriched with source snippets (toggle via include_snippets). The references sample is wrapped as { items, total, shown }; if references take longer than 2 seconds, the rest of the response still returns and `references_timed_out: true` is added. A part rust-analyzer failed to answer is null and named in `errors` ({ part: reason }); a null part that is not listed there means nothing was found.",
             position_schema(),
         ),
         tool(
@@ -418,7 +418,7 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_get_type_by_name",
-            "Look up a type or item by its name path without needing a file/position. Accepts a `name` like \"Calculator\" or \"crate::auth::User\" or \"serde_json::Value\". Resolves via workspace_symbol on the last segment, filters to entries whose container matches the path prefix, then runs hover + type_definition on the first match. Returns { matches: [...up to 10 candidates], total, shown, primary?: { hover, type_definition, location } }. The `primary` block is omitted when no match is found. Useful for code generation: \"can I use X, what methods does it have?\" without already knowing where it's defined.",
+            "Look up a type or item by its name path without needing a file/position. Accepts a `name` like \"Calculator\" or \"crate::auth::User\" or \"serde_json::Value\". Resolves via workspace_symbol on the last segment, filters to entries whose container matches the path prefix, then runs hover + type_definition on the first match. Returns { matches: [...up to 10 candidates], total, shown, primary?: { hover, type_definition, location, errors? } }. The `primary` block is omitted when no match is found; a part of it that rust-analyzer failed to answer is null and named in its `errors`, and when the file of the first match could not be opened it holds only `location` and `errors.open`. Useful for code generation: \"can I use X, what methods does it have?\" without already knowing where it's defined. It is built on the workspace symbol search and shares its limits: no match is not evidence that the item does not exist, and `total` is not a count of what exists.",
             json!({
                 "type": "object",
                 "properties": {
@@ -432,12 +432,12 @@ fn build_tools_raw() -> Vec<ToolDefinition> {
         ),
         tool(
             "rust_analyzer_impact",
-            "Estimate the blast radius of changing the symbol at the given position. In a single round-trip aggregates four buckets: `references` (textual usages), `callers` (semantic incoming calls), `implementors` (type-hierarchy subtypes — for traits, who implements them), and `tests` (related test items). Each bucket has shape { items, total, shown, timed_out? }; items are capped at 10 per bucket but `total` reflects the full count. Per-bucket 2 s timeouts ensure one slow workspace-wide search can't block the others. Use this before any non-trivial refactor.",
+            "Estimate the blast radius of changing the symbol at the given position. In a single round-trip aggregates four buckets: `references` (textual usages), `callers` (semantic incoming calls), `implementors` (type-hierarchy subtypes — for traits, who implements them), and `tests` (related test items). Each bucket has shape { items, total, shown, timed_out?, error? }; items are capped at 10 per bucket but `total` reflects the full count. Per-bucket 2 s timeouts ensure one slow workspace-wide search can't block the others. A bucket with `timed_out` or `error` is not a count: its `total` covers only what was found before, so do not read 0 there as \"unused\". Use this before any non-trivial refactor.",
             position_schema(),
         ),
         tool(
             "rust_analyzer_move_file",
-            "Move a file or directory inside the workspace, fixing up `mod`-declarations and `use`-imports along the way. Sequence: rust-analyzer computes the WorkspaceEdit via workspace/willRenameFiles, the server applies that edit on disk, then physically renames the file. Returns { moved: { from, to }, edits: { files_changed: [{ uri, edits_applied }], total_edits } }. Both paths are relative to the workspace root unless absolute; both must stay inside the workspace. Fails if the destination already exists.",
+            "Move a file or directory inside the workspace, fixing up `mod`-declarations and `use`-imports along the way. Sequence: rust-analyzer computes the WorkspaceEdit via workspace/willRenameFiles, the server applies that edit on disk, then physically renames the file. Returns { moved: { from, to }, edits: { files_changed: [{ uri, edits_applied }], total_edits }, note? }. rust-analyzer computes edits only for a rename within one directory: a move into another directory is carried out without edits, and `note` then says that no reference was updated, so `mod` declarations and `use` paths have to be fixed by hand. Both paths are relative to the workspace root unless absolute or a file: URI; both must lie inside the workspace once symlinks and `..` are resolved. A source that is a symlink is moved as the link; what it points to stays in place. Refused: the workspace root as source, a destination inside the source, a destination that already exists, a symlink to a relative path moved to another directory. If an edit is refused or a step fails, what was already done is undone and the error says whether anything is left changed.",
             json!({
                 "type": "object",
                 "properties": {

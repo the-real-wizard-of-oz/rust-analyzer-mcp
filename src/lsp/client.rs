@@ -14,19 +14,34 @@ use std::{
 use tokio::{
     io::{AsyncWriteExt, BufWriter},
     process::{Child, Command},
-    sync::{oneshot, Mutex, Notify},
+    sync::{oneshot, Mutex},
 };
 use tracing::{debug, info, warn};
 
 use crate::{
-    config::{INDEXING_WAIT_TIMEOUT_SECS, LSP_REQUEST_TIMEOUT_SECS},
+    config::{
+        request_timeout, CANCEL_WRITE_LIMIT_MILLIS, GRACEFUL_SHUTDOWN_TIMEOUT_SECS,
+        PROCESS_MONITOR_INTERVAL_MILLIS, QUIESCENT_TOKEN, REQUEST_ATTEMPTS,
+        STDERR_DRAIN_LIMIT_MILLIS,
+    },
     lsp::{
-        connection::{PendingEntry, PendingRequests, PendingTracker, ProgressMap, SharedStdin},
+        checks::FinishedChecks,
+        connection::{
+            ExitReport, Flycheck, FlycheckProgress, PendingEntry, PendingRequests, PendingTracker,
+            ProgressMap, SharedStdin, StderrTail,
+        },
         error::LspError,
     },
     protocol::lsp::LSPRequest,
+    uri,
     util::canonicalize_path,
 };
+
+/// How long a failure that an exit would explain waits for the monitor task's
+/// verdict: one poll interval, plus the longest it waits for stderr to drain,
+/// plus some room.
+const EXIT_VERDICT_GRACE: Duration =
+    Duration::from_millis(PROCESS_MONITOR_INTERVAL_MILLIS + STDERR_DRAIN_LIMIT_MILLIS + 250);
 
 tokio::task_local! {
     /// MCP request id (canonical key form) of the request handler that owns
@@ -53,37 +68,71 @@ pub struct RustAnalyzerClient {
     pub(super) process: Arc<Mutex<Option<Child>>>,
     pub(super) request_id: AtomicU64,
     pub(super) workspace_root: PathBuf,
+    /// The settings rust-analyzer is started with, and the answer to its configuration
+    /// requests afterwards.
+    pub(super) settings: Arc<Value>,
     pub(super) stdin: SharedStdin,
     pub(super) pending_requests: PendingRequests,
     pub(super) initialized: AtomicBool,
     pub(super) open_documents: Mutex<HashMap<String, OpenDocState>>,
     pub(super) diagnostics: Arc<Mutex<HashMap<String, Vec<Value>>>>,
-    /// Pulsed by the connection task whenever rust-analyzer publishes new
-    /// diagnostics. Lets `wait_for_diagnostics_change` block until something
-    /// arrives instead of busy-polling the diagnostics map.
-    pub(super) diagnostics_changed: Arc<Notify>,
     pub(super) progress: ProgressMap,
+    /// The cargo checks rust-analyzer reports, fed by the connection task.
+    pub(super) flycheck: FlycheckProgress,
+    /// Set when a check was asked for and rust-analyzer has never reported
+    /// one: a version too old to report them. Spares every later diagnostics
+    /// call the wait for a check to start.
+    pub(super) gave_up_on_checks: AtomicBool,
+    /// Numbers the cargo checks asked for on behalf of a diagnostics call.
+    pub(super) checks_asked: AtomicU64,
+    /// Counts the times the code was seen to change under rust-analyzer: a
+    /// document found changed or gone on disk. A cargo check that was under
+    /// way then has not seen the code as it is now.
+    pub(super) code_changes: AtomicU64,
+    /// The same count for each document by itself, for a report on one file:
+    /// that another file changed meanwhile is another caller at work and no
+    /// reason to distrust it. An entry stays when its document is closed, so
+    /// that closing and opening again still shows as a change.
+    pub(super) document_changes: parking_lot::Mutex<HashMap<String, u64>>,
+    /// Held by the one caller that is asking for a cargo check and waiting for
+    /// it: a second request would end the first caller's check to start its
+    /// own. Holds what the checks that ran to their end covered, so a caller
+    /// that waited its turn can tell whether one of them saw its code.
+    pub(super) check_turn: Mutex<FinishedChecks>,
     /// Set by the monitor task when rust-analyzer's process has exited. The MCP
     /// server polls this to decide whether to restart the client.
     pub(super) process_died: Arc<AtomicBool>,
+    /// The last lines rust-analyzer wrote to stderr; with its exit status the
+    /// only account of why it exited.
+    pub(super) stderr_tail: StderrTail,
+    /// How rust-analyzer exited, set by the monitor task before `process_died`.
+    pub(super) exit_report: ExitReport,
 }
 
 impl RustAnalyzerClient {
-    pub fn new(workspace_root: PathBuf) -> Self {
+    pub fn new(workspace_root: PathBuf, settings: Arc<Value>) -> Self {
         let workspace_root = canonicalize_path(workspace_root);
 
         Self {
             process: Arc::new(Mutex::new(None)),
             request_id: AtomicU64::new(1),
             workspace_root,
+            settings,
             stdin: Arc::new(Mutex::new(None)),
             pending_requests: Arc::new(PendingTracker::default()),
             initialized: AtomicBool::new(false),
             open_documents: Mutex::new(HashMap::new()),
             diagnostics: Arc::new(Mutex::new(HashMap::new())),
-            diagnostics_changed: Arc::new(Notify::new()),
             progress: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            flycheck: Arc::new(tokio::sync::watch::channel(Flycheck::default()).0),
+            gave_up_on_checks: AtomicBool::new(false),
+            checks_asked: AtomicU64::new(0),
+            code_changes: AtomicU64::new(0),
+            document_changes: parking_lot::Mutex::new(HashMap::new()),
+            check_turn: Mutex::new(FinishedChecks::default()),
             process_died: Arc::new(AtomicBool::new(false)),
+            stderr_tail: StderrTail::default(),
+            exit_report: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
 
@@ -97,7 +146,47 @@ impl RustAnalyzerClient {
         self.process_died.load(Ordering::Acquire)
     }
 
+    /// The error to report for a rust-analyzer that has exited: how it exited
+    /// and what it wrote last, as far as the monitor task got hold of it.
+    pub fn died_error(&self) -> LspError {
+        self.exit_report
+            .lock()
+            .clone()
+            .unwrap_or_else(|| LspError::process_died(None, &[], &[]))
+    }
+
+    /// Whether rust-analyzer turns out to have exited within `grace`. Used
+    /// after a failure that an exit would explain (a broken pipe, a failed
+    /// handshake): the monitor task notices an exit only at its next poll.
+    async fn exited_within(&self, grace: Duration) -> bool {
+        let deadline = std::time::Instant::now() + grace;
+        while !self.is_dead() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        true
+    }
+
+    /// Start rust-analyzer and complete the LSP handshake.
+    ///
+    /// A rust-analyzer that exits right away (not installed for the toolchain,
+    /// a broken wrapper) fails the handshake with a broken pipe or a dropped
+    /// request. What it wrote before exiting is the useful part, so that is
+    /// what a failed start reports when the process is gone.
     pub async fn start(&self) -> Result<()> {
+        match self.start_and_initialize().await {
+            Ok(()) => Ok(()),
+            Err(e) if self.exited_within(EXIT_VERDICT_GRACE).await => {
+                debug!("rust-analyzer start failed with: {}", e);
+                Err(anyhow::Error::new(self.died_error()))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn start_and_initialize(&self) -> Result<()> {
         info!(
             "Starting rust-analyzer process in workspace: {}",
             self.workspace_root.display()
@@ -152,14 +241,18 @@ impl RustAnalyzerClient {
 
         // Start connection handlers. The shared `stdin` lets the response loop
         // reply to server-initiated requests like `window/workDoneProgress/create`.
+        let stderr_reader =
+            super::connection::spawn_stderr_reader(stderr, Arc::clone(&self.stderr_tail));
         super::connection::start_handlers(
             stdout,
-            stderr,
-            Arc::clone(&self.stdin),
+            super::connection::ServerRequestAnswers {
+                stdin: Arc::clone(&self.stdin),
+                settings: Arc::clone(&self.settings),
+            },
             Arc::clone(&self.pending_requests),
             Arc::clone(&self.diagnostics),
-            Arc::clone(&self.diagnostics_changed),
             Arc::clone(&self.progress),
+            Arc::clone(&self.flycheck),
         );
 
         *self.process.lock().await = Some(child);
@@ -170,30 +263,64 @@ impl RustAnalyzerClient {
             Arc::clone(&self.process),
             Arc::clone(&self.process_died),
             Arc::clone(&self.pending_requests),
+            Arc::clone(&self.stderr_tail),
+            stderr_reader,
+            Arc::clone(&self.exit_report),
         );
 
         // Initialize LSP.
         self.initialize().await?;
         self.initialized.store(true, Ordering::Release);
 
-        // Send workspace/didChangeConfiguration to ensure settings are applied.
-        let config_params = json!({
-            "settings": {
-                "rust-analyzer": {
-                    "checkOnSave": {
-                        "enable": true,
-                        "command": "check",
-                        "allTargets": true
-                    }
-                }
-            }
-        });
+        // Tell rust-analyzer its configuration changed. It ignores what comes with the
+        // notification and asks for the settings itself, which the reader task answers.
+        let config_params = json!({ "settings": { "rust-analyzer": &*self.settings } });
         let _ = self
             .send_notification("workspace/didChangeConfiguration", Some(config_params))
             .await;
 
         info!("rust-analyzer client started and initialized");
         Ok(())
+    }
+
+    /// Whether rust-analyzer last reported itself quiescent, i.e. with the
+    /// workspace loaded and no load in flight. A client that has heard nothing
+    /// yet counts as loading.
+    pub fn is_loaded(&self) -> bool {
+        self.progress
+            .lock()
+            .get(QUIESCENT_TOKEN)
+            .is_some_and(|tx| *tx.borrow())
+    }
+
+    /// Wait until rust-analyzer reports the workspace as loaded, the process
+    /// dies, or `timeout` elapses. Returns `true` only in the first case.
+    ///
+    /// Per call, not per start: rust-analyzer goes back to loading whenever
+    /// the workspace changes shape (a `Cargo.toml` edit, a reload), and a
+    /// request sent then is answered from a partial index just like one sent
+    /// during the first load.
+    pub async fn wait_until_loaded(&self, timeout: Duration) -> bool {
+        // No deadline for a limit too long to put a date on, instead of the
+        // panic the plain addition ends in.
+        let deadline = std::time::Instant::now().checked_add(timeout);
+        loop {
+            if self.is_loaded() {
+                return true;
+            }
+            if self.is_dead() {
+                return false;
+            }
+            let remaining = deadline.map_or(Duration::MAX, |deadline| {
+                deadline.saturating_duration_since(std::time::Instant::now())
+            });
+            if remaining.is_zero() {
+                return false;
+            }
+            // Short slices, so a process that exits while loading ends the wait.
+            let slice = remaining.min(Duration::from_millis(500));
+            self.wait_for_progress_end(QUIESCENT_TOKEN, slice).await;
+        }
     }
 
     pub(super) async fn send_notification(
@@ -212,6 +339,7 @@ impl RustAnalyzerClient {
 
         debug!("Sending LSP notification: {}", method);
 
+        // Under the stdin lock so concurrent senders don't interleave headers/bodies.
         let mut stdin_lock = self.stdin.lock().await;
         let stdin = stdin_lock
             .as_mut()
@@ -222,10 +350,91 @@ impl RustAnalyzerClient {
         Ok(())
     }
 
+    /// Tell rust-analyzer to stop working on the requests with these ids,
+    /// within a limit of its own.
+    ///
+    /// The one who asks is done waiting: a caller whose time is up, or a
+    /// cancelled call about to be aborted. Writing waits its turn behind
+    /// whatever is being written, and a rust-analyzer in a long turn of its
+    /// main loop takes nothing in meanwhile, so without a limit the asker
+    /// would be held for that long. A notification this small is either still
+    /// to be written or in the write buffer whole when the limit cuts in, so
+    /// the stream stays in step.
+    async fn send_cancel_requests(&self, lsp_ids: &[u64]) {
+        let cancelling = async {
+            for id in lsp_ids {
+                let params = json!({ "id": id });
+                if let Err(e) = self
+                    .send_notification("$/cancelRequest", Some(params))
+                    .await
+                {
+                    debug!("Failed to send $/cancelRequest for {}: {}", id, e);
+                }
+            }
+        };
+        let limit = Duration::from_millis(CANCEL_WRITE_LIMIT_MILLIS);
+        if tokio::time::timeout(limit, cancelling).await.is_err() {
+            debug!(
+                "$/cancelRequest for {:?} could not be written within {:?}",
+                lsp_ids, limit
+            );
+        }
+    }
+
+    /// Ask rust-analyzer something and wait for its answer.
+    ///
+    /// rust-analyzer abandons a request whose analysis is superseded while it
+    /// works on it ("content modified"), and every `didChange` this server
+    /// sends — for any tool call, on any file — can do that to a request in
+    /// flight. It means "ask again", so that is done here, for every caller.
     pub(super) async fn send_request(
         &self,
         method: &str,
         params: Option<Value>,
+    ) -> Result<Value, LspError> {
+        self.send_request_within(method, params, request_timeout())
+            .await
+    }
+
+    /// As [`Self::send_request`], with `limit` in place of the request
+    /// timeout. The limit is on the request as its caller sees it, so the
+    /// attempts share it.
+    async fn send_request_within(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        limit: Duration,
+    ) -> Result<Value, LspError> {
+        let deadline = tokio::time::Instant::now() + limit;
+        let mut attempt = 1;
+        loop {
+            match self
+                .send_request_once(method, params.clone(), deadline)
+                .await
+            {
+                Err(LspError::ContentModified { .. }) if attempt < REQUEST_ATTEMPTS => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(LspError::Timeout(method.to_string()));
+                    }
+                    info!(
+                        "rust-analyzer abandoned {} (content modified), asking again ({}/{})",
+                        method, attempt, REQUEST_ATTEMPTS
+                    );
+                    attempt += 1;
+                }
+                Err(LspError::ContentModified { .. }) => {
+                    return Err(LspError::ContentModified { attempts: attempt });
+                }
+                answer => return answer,
+            }
+        }
+    }
+
+    async fn send_request_once(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        deadline: tokio::time::Instant,
     ) -> Result<Value, LspError> {
         let id = self.request_id.fetch_add(1, Ordering::Relaxed);
 
@@ -262,22 +471,33 @@ impl RustAnalyzerClient {
                 self.pending_requests.take(id);
                 return Err(LspError::Transport("no stdin available".to_string()));
             };
-            if let Err(e) = stdin.write_all(message.as_bytes()).await {
+            let written = match stdin.write_all(message.as_bytes()).await {
+                Ok(()) => stdin.flush().await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = written {
+                drop(stdin_lock);
                 self.pending_requests.take(id);
+                // Writing to a rust-analyzer that just exited fails before the
+                // monitor task has noticed the exit; say that it exited, and
+                // why, rather than "broken pipe".
+                if self.exited_within(EXIT_VERDICT_GRACE).await {
+                    return Err(self.died_error());
+                }
                 return Err(LspError::Transport(format!("write: {}", e)));
-            }
-            if let Err(e) = stdin.flush().await {
-                self.pending_requests.take(id);
-                return Err(LspError::Transport(format!("flush: {}", e)));
             }
         }
 
-        // Wait for response with timeout.
-        match tokio::time::timeout(Duration::from_secs(LSP_REQUEST_TIMEOUT_SECS), rx).await {
+        // Wait for the response until the deadline.
+        match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(LspError::Cancelled),
             Err(_) => {
                 self.pending_requests.take(id);
+                // Nobody waits for the answer any more; without this
+                // rust-analyzer works it out all the same, and the caller's
+                // next try is queued behind it.
+                self.send_cancel_requests(&[id]).await;
                 Err(LspError::Timeout(method.to_string()))
             }
         }
@@ -302,43 +522,21 @@ impl RustAnalyzerClient {
             mcp_request_id
         );
 
+        // Let the waiting handlers go first; telling rust-analyzer comes
+        // second and may not get through in time.
+        let mut lsp_ids = Vec::with_capacity(entries.len());
         for (lsp_id, entry) in entries {
             let _ = entry.sender.send(Err(LspError::Cancelled));
-            let params = json!({ "id": lsp_id });
-            if let Err(e) = self
-                .send_notification("$/cancelRequest", Some(params))
-                .await
-            {
-                warn!("Failed to send $/cancelRequest for {}: {}", lsp_id, e);
-            }
+            lsp_ids.push(lsp_id);
         }
+        self.send_cancel_requests(&lsp_ids).await;
     }
 
     async fn initialize(&self) -> Result<()> {
         let init_params = json!({
             "processId": std::process::id(),
-            "rootUri": format!("file://{}", self.workspace_root.display()),
-            "initializationOptions": {
-                "cargo": {
-                    "buildScripts": {
-                        "enable": true
-                    }
-                },
-                "checkOnSave": {
-                    "enable": true,
-                    "command": "check",
-                    "allTargets": true
-                },
-                "diagnostics": {
-                    "enable": true,
-                    "experimental": {
-                        "enable": true
-                    }
-                },
-                "procMacro": {
-                    "enable": true
-                }
-            },
+            "rootUri": uri::path_to_uri(&self.workspace_root)?,
+            "initializationOptions": &*self.settings,
             "capabilities": {
                 "textDocument": {
                     "hover": {
@@ -365,7 +563,12 @@ impl RustAnalyzerClient {
                         "dynamicRegistration": false
                     },
                     "references": {},
-                    "documentSymbol": {},
+                    // Without this rust-analyzer answers in the flat shape, whose
+                    // only position is the item's full range: it starts at the doc
+                    // comment or attribute, not at the name, and loses nesting.
+                    "documentSymbol": {
+                        "hierarchicalDocumentSymbolSupport": true
+                    },
                     "codeAction": {
                         "codeActionLiteralSupport": {
                             "codeActionKind": {
@@ -418,10 +621,20 @@ impl RustAnalyzerClient {
                     },
                     "fileOperations": {
                         "willRename": true
+                    },
+                    // Renaming a module renames its file, which rust-analyzer refuses to work
+                    // out at all for a client that has not said it understands file operations.
+                    "workspaceEdit": {
+                        "documentChanges": true,
+                        "resourceOperations": ["create", "rename", "delete"],
+                        "failureHandling": "abort"
                     }
                 },
                 "window": {
                     "workDoneProgress": true
+                },
+                "experimental": {
+                    "serverStatusNotification": true
                 }
             }
         });
@@ -440,8 +653,8 @@ impl RustAnalyzerClient {
 
     /// Wait until rust-analyzer reports `$/progress` `end` for the given token, or
     /// the timeout elapses. If the token has already ended (or never been seen and
-    /// then quickly ends), this returns immediately. Returns `Err(())` on timeout.
-    pub async fn wait_for_progress_end(&self, token: &str, timeout: Duration) -> Result<(), ()> {
+    /// then quickly ends), this returns immediately. Returns whether it ended.
+    pub async fn wait_for_progress_end(&self, token: &str, timeout: Duration) -> bool {
         let mut rx = {
             let mut map = self.progress.lock();
             let sender = map.entry(token.to_string()).or_insert_with(|| {
@@ -452,7 +665,7 @@ impl RustAnalyzerClient {
         };
 
         if *rx.borrow() {
-            return Ok(());
+            return true;
         }
 
         tokio::time::timeout(timeout, async {
@@ -463,21 +676,7 @@ impl RustAnalyzerClient {
             }
         })
         .await
-        .map_err(|_| ())
-    }
-
-    /// Block until rust-analyzer publishes a `textDocument/publishDiagnostics`
-    /// for *any* URI, or `timeout` elapses. Returns `Ok(())` on a publish,
-    /// `Err(())` on timeout. Call repeatedly in a loop and re-check the
-    /// diagnostics map for the URI you actually care about — `Notify` pulses
-    /// don't carry payload, so multiple URIs share the same wake-up.
-    pub async fn wait_for_diagnostics_change(&self, timeout: Duration) -> Result<(), ()> {
-        // Subscribe BEFORE the await so we don't miss a pulse that arrives
-        // between the caller's last map-check and our `notified()` call.
-        let notified = self.diagnostics_changed.notified();
-        tokio::time::timeout(timeout, notified)
-            .await
-            .map_err(|_| ())
+        .is_ok()
     }
 
     pub async fn is_open(&self, uri: &str) -> bool {
@@ -529,6 +728,8 @@ impl RustAnalyzerClient {
         state.content_hash = new_hash;
         state.mtime = mtime;
         drop(open_docs);
+
+        self.note_change_of(uri);
 
         // Old diagnostics are now stale for this content.
         self.diagnostics.lock().await.remove(uri);
@@ -587,30 +788,22 @@ impl RustAnalyzerClient {
                 content_hash: hash_content(content),
             },
         );
-        drop(open_docs);
 
-        // Send didSave to trigger cargo check.
-        let save_params = json!({
-            "textDocument": {
-                "uri": uri
-            }
-        });
-        self.send_notification("textDocument/didSave", Some(save_params))
-            .await?;
-
-        // Wait until rust-analyzer has finished priming its symbol cache. This is
-        // the modern equivalent of the old "Indexing" token — once `cachePriming`
-        // ends, hover/definition/references see resolved symbols. Best-effort:
-        // on timeout we fall through, individual tool handlers already cope with
-        // null responses during indexing.
-        let _ = self
-            .wait_for_progress_end(
-                "rustAnalyzer/cachePriming",
-                Duration::from_secs(INDEXING_WAIT_TIMEOUT_SECS),
-            )
-            .await;
-
+        // No save follows the open. A save has rust-analyzer end the cargo
+        // check it is running and start it over, so that calls opening one
+        // file after another kept every check from reaching its end; and a
+        // diagnostics call asks for the check it needs itself.
         Ok(())
+    }
+
+    /// Records that `uri` was found changed or gone on disk.
+    pub(super) fn note_change_of(&self, uri: &str) {
+        self.code_changes.fetch_add(1, Ordering::AcqRel);
+        *self
+            .document_changes
+            .lock()
+            .entry(uri.to_string())
+            .or_default() += 1;
     }
 
     /// Re-sync every already-open document whose on-disk state moved since we
@@ -643,7 +836,7 @@ impl RustAnalyzerClient {
         }
 
         let checks = snapshot.into_iter().map(|(uri, known_mtime)| async move {
-            let path = uri_to_local_path(&uri)?;
+            let path = uri::uri_to_path(&uri)?;
             let current_mtime = tokio::fs::metadata(&path)
                 .await
                 .ok()
@@ -702,6 +895,7 @@ impl RustAnalyzerClient {
         if !removed {
             return Ok(());
         }
+        self.note_change_of(uri);
         self.diagnostics.lock().await.remove(uri);
         let params = json!({
             "textDocument": { "uri": uri }
@@ -713,14 +907,25 @@ impl RustAnalyzerClient {
 
     pub async fn shutdown(&self) -> Result<()> {
         if self.initialized.swap(false, Ordering::AcqRel) {
-            if let Err(e) = self.send_request("shutdown", None).await {
-                debug!(
-                    "LSP shutdown request failed (process may already be gone): {}",
-                    e
-                );
-            }
-            if let Err(e) = self.send_notification("exit", None).await {
-                debug!("LSP exit notification failed: {}", e);
+            // Its own short limit: the caller holds the workspace locked for
+            // as long as this takes, and the process is killed below anyway.
+            // The limit is on the asking as a whole, writes included: nothing
+            // can be written to a rust-analyzer that has stopped reading, and
+            // the kill below has to be reached all the same.
+            let limit = Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECS);
+            let asking = async {
+                if let Err(e) = self.send_request_within("shutdown", None, limit).await {
+                    debug!(
+                        "LSP shutdown request failed (process may already be gone): {}",
+                        e
+                    );
+                }
+                if let Err(e) = self.send_notification("exit", None).await {
+                    debug!("LSP exit notification failed: {}", e);
+                }
+            };
+            if tokio::time::timeout(limit, asking).await.is_err() {
+                debug!("rust-analyzer could not be asked to shut down within {limit:?}");
             }
         }
 
@@ -783,13 +988,6 @@ impl Resync {
     }
 }
 
-/// Inverse of the `format!("file://{}", path.display())` we use everywhere to
-/// build document URIs. Deliberately not a general URI parser — we only ever
-/// resolve URIs we minted ourselves, which are never percent-encoded.
-fn uri_to_local_path(uri: &str) -> Option<PathBuf> {
-    uri.strip_prefix("file://").map(PathBuf::from)
-}
-
 fn hash_content(content: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     content.hash(&mut hasher);
@@ -811,4 +1009,111 @@ fn find_rust_analyzer() -> Result<PathBuf> {
     Err(anyhow!(
         "Failed to find rust-analyzer in PATH or ~/.cargo/bin. Please ensure rust-analyzer is installed."
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lsp::connection::handle_server_status;
+
+    fn report_quiescent(client: &RustAnalyzerClient, quiescent: bool) {
+        handle_server_status(
+            &json!({
+                "method": "experimental/serverStatus",
+                "params": { "health": "ok", "quiescent": quiescent }
+            }),
+            &client.progress,
+            &client.flycheck,
+        );
+    }
+
+    /// A cancelled call is aborted only after rust-analyzer was told, and the
+    /// telling waits its turn to write; the way in can be taken for long.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_call_is_let_go_though_nothing_can_be_written_just_now() {
+        let client = RustAnalyzerClient::new(PathBuf::from("."), Arc::new(Value::Null));
+        let (tx, rx) = oneshot::channel();
+        client.pending_requests.insert(
+            7,
+            PendingEntry {
+                method: "textDocument/hover".to_string(),
+                sender: tx,
+                mcp_request_id: Some("n:1".to_string()),
+            },
+        );
+        // Someone else is writing, and does not get through.
+        let _writing = client.stdin.lock().await;
+
+        let cancelled =
+            tokio::time::timeout(Duration::from_secs(30), client.cancel_mcp("n:1")).await;
+
+        assert!(
+            cancelled.is_ok(),
+            "cancelling waited for its turn to write for as long as that took"
+        );
+        assert!(
+            matches!(rx.await, Ok(Err(LspError::Cancelled))),
+            "the waiting handler was not told that its request is cancelled"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_counts_as_loaded_only_while_rust_analyzer_says_so() {
+        let client = RustAnalyzerClient::new(PathBuf::from("."), Arc::new(Value::Null));
+        // A client that has heard nothing yet, as after every (re)start.
+        assert!(!client.wait_until_loaded(Duration::from_millis(20)).await);
+
+        report_quiescent(&client, true);
+        assert!(client.wait_until_loaded(Duration::ZERO).await);
+
+        // A reload makes rust-analyzer busy again, and the wait applies again.
+        report_quiescent(&client, false);
+        assert!(!client.wait_until_loaded(Duration::from_millis(20)).await);
+    }
+
+    #[tokio::test]
+    async fn the_wait_ends_as_soon_as_the_workspace_is_loaded() {
+        let client = Arc::new(RustAnalyzerClient::new(
+            PathBuf::from("."),
+            Arc::new(Value::Null),
+        ));
+        let reporter = Arc::clone(&client);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            report_quiescent(&reporter, true);
+        });
+
+        let started = std::time::Instant::now();
+        assert!(client.wait_until_loaded(Duration::from_secs(30)).await);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn the_wait_ends_when_rust_analyzer_exits_while_loading() {
+        let client = Arc::new(RustAnalyzerClient::new(
+            PathBuf::from("."),
+            Arc::new(Value::Null),
+        ));
+        let monitor = Arc::clone(&client);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            monitor.process_died.store(true, Ordering::Release);
+        });
+
+        let started = std::time::Instant::now();
+        assert!(!client.wait_until_loaded(Duration::from_secs(30)).await);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn a_limit_too_long_to_put_a_date_on_is_a_wait_without_one() {
+        let client = RustAnalyzerClient::new(PathBuf::from("."), Arc::new(Value::Null));
+        report_quiescent(&client, true);
+        assert!(client.wait_until_loaded(Duration::MAX).await);
+
+        // Still ended by what ends any wait.
+        report_quiescent(&client, false);
+        client.process_died.store(true, Ordering::Release);
+        assert!(!client.wait_until_loaded(Duration::MAX).await);
+    }
 }

@@ -39,7 +39,7 @@ impl MCPTestClient {
         eprintln!("[start_isolated] Using workspace: {:?}", workspace);
         eprintln!("[start_isolated] Process ID: {}", std::process::id());
 
-        let client = Self::start_internal(&workspace, Some(isolated_project)).await?;
+        let client = Self::start_internal(&workspace, Some(isolated_project), &[]).await?;
         Ok(client)
     }
 
@@ -53,20 +53,27 @@ impl MCPTestClient {
             workspace
         );
 
-        let client = Self::start_internal(&workspace, Some(isolated_project)).await?;
+        let client = Self::start_internal(&workspace, Some(isolated_project), &[]).await?;
         Ok(client)
     }
 
     /// Start a new MCP server process with a provided workspace path.
     /// Use this when you don't need isolation (e.g., for benchmarks or specific test setups).
     pub async fn start(workspace: &Path) -> Result<Self> {
-        Self::start_internal(workspace, None).await
+        Self::start_internal(workspace, None, &[]).await
+    }
+
+    /// Start a new MCP server process with extra environment variables, applied after the
+    /// isolation ones so a test can override them.
+    pub async fn start_with_env(workspace: &Path, envs: &[(&str, &str)]) -> Result<Self> {
+        Self::start_internal(workspace, None, envs).await
     }
 
     /// Internal method to start the MCP server.
     async fn start_internal(
         workspace: &Path,
         isolated_project: Option<IsolatedProject>,
+        envs: &[(&str, &str)],
     ) -> Result<Self> {
         // Add a small random delay to avoid races when tests start in parallel
         let delay_ms = (std::time::SystemTime::now()
@@ -90,7 +97,7 @@ impl MCPTestClient {
             debug_binary
         } else {
             // Fall back to cargo run if binary not built
-            return Self::start_with_cargo_internal(workspace, isolated_project).await;
+            return Self::start_with_cargo_internal(workspace, isolated_project, envs).await;
         };
 
         // Generate unique IDs for this test instance
@@ -125,6 +132,7 @@ impl MCPTestClient {
             .env("CARGO_TARGET_DIR", format!("{}/target", temp_dir))
             // Disable workspace-registry persistence in tests.
             .env("RUST_ANALYZER_MCP_STATE_DIR", "")
+            .envs(envs.iter().copied())
             .spawn()?;
 
         let stdin = process.stdin.take().unwrap();
@@ -161,6 +169,7 @@ impl MCPTestClient {
     async fn start_with_cargo_internal(
         workspace: &Path,
         isolated_project: Option<IsolatedProject>,
+        envs: &[(&str, &str)],
     ) -> Result<Self> {
         // Generate unique IDs for this test instance
         let unique_id = format!(
@@ -192,6 +201,7 @@ impl MCPTestClient {
             .env("CARGO_TARGET_DIR", format!("{}/target", temp_dir))
             // Disable workspace-registry persistence in tests.
             .env("RUST_ANALYZER_MCP_STATE_DIR", "")
+            .envs(envs.iter().copied())
             .spawn()?;
 
         let stdin = process.stdin.take().unwrap();
@@ -297,6 +307,26 @@ impl MCPTestClient {
         params: Option<Value>,
         timeout_duration: Duration,
     ) -> Result<Value> {
+        let response = self
+            .send_request_for_response(method, params, timeout_duration)
+            .await?;
+
+        // Check for errors
+        if let Some(error) = response.get("error") {
+            return Err(anyhow::anyhow!("MCP error: {}", error));
+        }
+
+        Ok(response.get("result").cloned().unwrap_or(json!(null)))
+    }
+
+    /// Send a request and return the whole JSON-RPC response, error member included, for tests
+    /// that assert on the error the server answers with.
+    pub async fn send_request_for_response(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout_duration: Duration,
+    ) -> Result<Value> {
         let id = self.request_id.fetch_add(1, Ordering::SeqCst);
 
         let mut request = json!({
@@ -304,12 +334,10 @@ impl MCPTestClient {
             "id": id,
             "method": method
         });
-
         if let Some(params) = params {
             request["params"] = params;
         }
 
-        // Send request
         let request_str = serde_json::to_string(&request)?;
         {
             let mut stdin = self.stdin.lock().await;
@@ -318,7 +346,6 @@ impl MCPTestClient {
             stdin.flush().await?;
         }
 
-        // Read response with timeout
         let response_line = timeout(timeout_duration, async {
             let mut line = String::new();
             let mut stdout = self.stdout.lock().await;
@@ -328,14 +355,7 @@ impl MCPTestClient {
         .await
         .map_err(|_| anyhow::anyhow!("Request timeout after {:?}", timeout_duration))??;
 
-        let response: Value = serde_json::from_str(&response_line)?;
-
-        // Check for errors
-        if let Some(error) = response.get("error") {
-            return Err(anyhow::anyhow!("MCP error: {}", error));
-        }
-
-        Ok(response.get("result").cloned().unwrap_or(json!(null)))
+        Ok(serde_json::from_str(&response_line)?)
     }
 
     /// Initialize the MCP server

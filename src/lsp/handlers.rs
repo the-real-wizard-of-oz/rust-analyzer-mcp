@@ -2,11 +2,11 @@ use anyhow::Result;
 use serde_json::{json, Value};
 use tracing::debug;
 
-use super::{client::RustAnalyzerClient, error::LspError};
+use super::{checks::Published, client::RustAnalyzerClient, error::LspError};
 
 /// Coerce an `LspError` to `Ok(null)` when the predicate matches (used to
-/// turn "no symbol here" / "index not ready" into a lookup miss the LLM can
-/// recognize), otherwise propagate the error.
+/// turn "no symbol here" into a lookup miss the LLM can recognize), otherwise
+/// propagate the error.
 fn coerce_null<F>(res: std::result::Result<Value, LspError>, treat_as_null: F) -> Result<Value>
 where
     F: Fn(&LspError) -> bool,
@@ -28,10 +28,21 @@ fn strict(res: std::result::Result<Value, LspError>) -> Result<Value> {
     res.map_err(anyhow::Error::new)
 }
 
-/// Rename-style coercion: also treats `InvalidParams` as a miss because
-/// rust-analyzer reports "no renamable symbol" via -32602 instead of null.
+/// Rename-style coercion: rust-analyzer reports "no renamable symbol here" via
+/// -32602 instead of null, which is a miss. Its other refusals of a rename
+/// come with the same code and are passed on in its own words: an invalid new
+/// name or a symbol that cannot be renamed is something the caller can act on.
 fn rename_lookup_to_null(res: std::result::Result<Value, LspError>) -> Result<Value> {
-    coerce_null(res, LspError::is_no_rename_target)
+    match res {
+        Err(LspError::InvalidParams(reason))
+            if !LspError::InvalidParams(reason.clone()).is_no_rename_target() =>
+        {
+            Err(anyhow::anyhow!(
+                "rust-analyzer refused the rename: {reason}"
+            ))
+        }
+        other => coerce_null(other, LspError::is_no_rename_target),
+    }
 }
 
 impl RustAnalyzerClient {
@@ -135,8 +146,16 @@ impl RustAnalyzerClient {
         }
     }
 
-    pub async fn workspace_diagnostics(&self) -> Result<Value> {
-        // Try workspace/diagnostic if available, otherwise collect from all open documents.
+    /// What is known about every file there is something to say about.
+    ///
+    /// rust-analyzer does not offer `workspace/diagnostic`, so in practice
+    /// this is put together here: what a cargo check published about any file,
+    /// opened or not, and for the open documents rust-analyzer's own analysis
+    /// asked for afresh. `published` is the first of the two, read by the
+    /// caller at the moment it knew the check to be over; whether that check
+    /// has seen the code as it is now is the caller's business as well, see
+    /// [`Self::fresh_workspace_diagnostics`].
+    pub(super) async fn workspace_diagnostics(&self, published: Published) -> Result<Value> {
         let params = json!({
             "identifier": "rust-analyzer",
             "previousResultId": null
@@ -147,19 +166,39 @@ impl RustAnalyzerClient {
             .await
         {
             Ok(response) => Ok(response),
+            // Only a rust-analyzer that does not offer the request gets the
+            // report put together here. A request that timed out, was
+            // refused, or died with rust-analyzer says nothing about the
+            // workspace, and a report made without it would read as "no
+            // errors".
+            Err(e) if !e.is_no_result() => Err(anyhow::Error::new(e)),
             Err(_) => {
-                // Fallback: return diagnostics for all open documents.
-                let mut all_diagnostics = json!({});
                 let open_uris: Vec<String> =
                     self.open_documents.lock().await.keys().cloned().collect();
 
-                for doc_uri in &open_uris {
-                    if let Ok(diag) = self.diagnostics(doc_uri).await {
-                        all_diagnostics[doc_uri] = diag;
+                // A document that cannot be asked about fails the report: left
+                // out, it would look like a document with nothing wrong.
+                let of_open_documents =
+                    futures::future::try_join_all(open_uris.iter().map(|uri| {
+                        self.analysed_and_published(
+                            uri,
+                            published.get(uri).cloned().unwrap_or_default(),
+                        )
+                    }))
+                    .await?;
+
+                let mut all_diagnostics = serde_json::Map::new();
+                for (uri, diagnostics) in open_uris.into_iter().zip(of_open_documents) {
+                    all_diagnostics.insert(uri, diagnostics);
+                }
+                // A cargo check reports on files nobody opened, too.
+                for (uri, diagnostics) in published {
+                    if !all_diagnostics.contains_key(&uri) {
+                        all_diagnostics.insert(uri, json!(diagnostics));
                     }
                 }
 
-                Ok(all_diagnostics)
+                Ok(Value::Object(all_diagnostics))
             }
         }
     }

@@ -4,8 +4,9 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use crate::{
+    config::workspace_load_wait,
     diagnostics::format_diagnostics,
-    lsp::RustAnalyzerClient,
+    lsp::{Coverage, RustAnalyzerClient},
     protocol::mcp::{ContentItem, ToolResult},
 };
 
@@ -26,7 +27,7 @@ use super::{
         WORKSPACE_DIAGNOSTICS_DEFAULT_LIMIT, WORKSPACE_SYMBOL_DEFAULT_LIMIT,
     },
     workspace::WorkspaceEntry,
-    workspace_edit::apply_workspace_edit,
+    workspace_edit::{complete_file_renames, plan_workspace_edit, Undone},
 };
 
 /// Tool-argument extractors. Each one validates a single named argument and
@@ -136,8 +137,81 @@ fn wrap(value: Value) -> Result<ToolResult> {
     })
 }
 
-/// Common path: resolve workspace from args, extract file_path, ensure the
-/// document is open, then run the LSP call.
+/// Refuse to answer from a partial index.
+///
+/// While rust-analyzer loads a workspace it answers what it is asked from
+/// whatever it has: `null` for a hover, `[]` for references or a symbol
+/// search. Those are also its answers for a position that is not on a symbol
+/// and for a symbol nothing refers to, and nothing in the response tells them
+/// apart, so "not loaded yet" reads as "this code is unused". Wait for the
+/// load instead, and say so when the wait runs out.
+async fn ensure_index_ready(client: &RustAnalyzerClient) -> Result<()> {
+    ensure_index_ready_within(client, workspace_load_wait()).await
+}
+
+async fn ensure_index_ready_within(
+    client: &RustAnalyzerClient,
+    limit: std::time::Duration,
+) -> Result<()> {
+    // A limit of zero turns the gate off: answer from whatever is loaded.
+    if limit.is_zero() || client.wait_until_loaded(limit).await {
+        return Ok(());
+    }
+    Err(still_loading(
+        client,
+        limit,
+        "An answer worked out now would be from a partial index, and an empty \
+         or null result would not mean that nothing is there.",
+    ))
+}
+
+/// The gate for tools whose result is applied rather than read: a rename
+/// computed from a partial index misses references, and applying it leaves
+/// the code half renamed. Turning the wait off does not open this gate; it
+/// only stops it from waiting.
+async fn ensure_index_ready_for_edit(client: &RustAnalyzerClient) -> Result<()> {
+    ensure_index_ready_for_edit_within(client, workspace_load_wait()).await
+}
+
+async fn ensure_index_ready_for_edit_within(
+    client: &RustAnalyzerClient,
+    limit: std::time::Duration,
+) -> Result<()> {
+    if client.wait_until_loaded(limit).await {
+        return Ok(());
+    }
+    Err(still_loading(
+        client,
+        limit,
+        "An edit worked out now could miss references, and applying it would \
+         leave the code half changed.",
+    ))
+}
+
+fn still_loading(
+    client: &RustAnalyzerClient,
+    limit: std::time::Duration,
+    consequence: &str,
+) -> anyhow::Error {
+    // The wait also ends when rust-analyzer exits; that is the thing to report then.
+    if client.is_dead() {
+        return anyhow::Error::new(client.died_error());
+    }
+    let waited = if limit.is_zero() {
+        String::new()
+    } else {
+        format!(" after {}s", limit.as_secs())
+    };
+    anyhow!(
+        "rust-analyzer is still loading the workspace{waited}. {consequence} Ask \
+         again once it has settled; rust_analyzer_symbols on a single file works \
+         in the meantime."
+    )
+}
+
+/// Common path for tools that need the index: resolve workspace from args,
+/// extract file_path, ensure the document is open, wait for the workspace to
+/// be loaded, then run the LSP call.
 async fn with_doc<F, Fut>(
     server: &Arc<RustAnalyzerMCPServer>,
     args: &Value,
@@ -147,12 +221,38 @@ where
     F: FnOnce(Arc<RustAnalyzerClient>, String) -> Fut,
     Fut: std::future::Future<Output = Result<Value>>,
 {
+    let (client, uri) = open_doc(server, args).await?;
+    ensure_index_ready(&client).await?;
+    let value = f(client, uri).await?;
+    wrap(value)
+}
+
+/// Like [`with_doc`], for tools whose answer is worked out from the one file
+/// alone (its symbols, its syntax tree). They answer while the workspace is
+/// still loading, and are what is left to ask then.
+async fn with_doc_from_file_alone<F, Fut>(
+    server: &Arc<RustAnalyzerMCPServer>,
+    args: &Value,
+    f: F,
+) -> Result<ToolResult>
+where
+    F: FnOnce(Arc<RustAnalyzerClient>, String) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    let (client, uri) = open_doc(server, args).await?;
+    let value = f(client, uri).await?;
+    wrap(value)
+}
+
+async fn open_doc(
+    server: &Arc<RustAnalyzerMCPServer>,
+    args: &Value,
+) -> Result<(Arc<RustAnalyzerClient>, String)> {
     let ws = server.resolve_workspace(args).await?;
     let file_path = params::file_path(args)?;
     let uri = ws.open_document_if_needed(&file_path).await?;
     let client = ws.current_client().await?;
-    let value = f(client, uri).await?;
-    wrap(value)
+    Ok((client, uri))
 }
 
 pub async fn handle_tool_call(
@@ -179,6 +279,7 @@ pub async fn handle_tool_call(
             let ws = server.resolve_workspace(&args).await?;
             let uri = ws.open_document_if_needed(&file_path).await?;
             let client = ws.current_client().await?;
+            ensure_index_ready(&client).await?;
             let value = client.hover(&uri, line, ch).await?;
             wrap(truncate_hover(value, HOVER_MAX_BYTES, verbose))
         }
@@ -208,6 +309,7 @@ pub async fn handle_tool_call(
             let ws = server.resolve_workspace(&args).await?;
             let uri = ws.open_document_if_needed(&file_path).await?;
             let client = ws.current_client().await?;
+            ensure_index_ready(&client).await?;
             let value = client.completion(&uri, line, ch).await?;
             wrap(truncate_completion(value, limit, verbose))
         }
@@ -219,12 +321,16 @@ pub async fn handle_tool_call(
                 verbose,
                 DOCUMENT_SYMBOLS_DEFAULT_LIMIT,
             );
-            with_doc(server, &args, move |c, uri| async move {
+            with_doc_from_file_alone(server, &args, move |c, uri| async move {
                 let value = c.document_symbols(&uri).await?;
                 Ok(shape_document_symbols(value, cursor, limit, verbose))
             })
             .await
         }
+        // Gated although it reads one file: asked before the workspace is
+        // loaded, rust-analyzer 1.99 answers `null`, "nothing to change", for
+        // a file that does need formatting (seen on one with an `async fn`).
+        // The edition to format for is a property of the file's crate.
         "rust_analyzer_format" => {
             with_doc(server, &args, move |c, uri| async move {
                 c.formatting(&uri).await
@@ -244,10 +350,10 @@ pub async fn handle_tool_call(
                 .as_str()
                 .ok_or_else(|| anyhow!("Missing new_name"))?
                 .to_string();
-            with_doc(server, &args, move |c, uri| async move {
-                c.rename(&uri, line, ch, &new_name).await
-            })
-            .await
+            let (client, uri) = open_doc(server, &args).await?;
+            ensure_index_ready_for_edit(&client).await?;
+            let edit = client.rename(&uri, line, ch, &new_name).await?;
+            wrap(complete_file_renames(&client, edit).await?)
         }
         "rust_analyzer_prepare_rename" => {
             let (line, ch) = params::position(&args)?;
@@ -338,7 +444,7 @@ pub async fn handle_tool_call(
         }
         "rust_analyzer_syntax_tree" => {
             let range = params::optional_range(&args)?;
-            with_doc(server, &args, move |c, uri| async move {
+            with_doc_from_file_alone(server, &args, move |c, uri| async move {
                 c.syntax_tree(&uri, range).await
             })
             .await
@@ -393,6 +499,10 @@ async fn handle_explore_symbol(
     let ws = server.resolve_workspace(&args).await?;
     let uri = ws.open_document_if_needed(&file_path).await?;
     let client = ws.current_client().await?;
+    // Before the buckets: during a load every one of them would come back
+    // null or run out of its two seconds, and the composite would read as
+    // "nothing known about this symbol".
+    ensure_index_ready(&client).await?;
 
     let refs_timeout = std::time::Duration::from_secs(2);
 
@@ -404,17 +514,26 @@ async fn handle_explore_symbol(
         tokio::time::timeout(refs_timeout, client.references(&uri, line, ch)),
     );
 
-    // Treat a per-sub-call LSP error as null — explore_symbol is best-effort
-    // and one failure shouldn't poison the rest. Real errors are still logged
-    // by the LSP layer.
-    let hover = hover_res.unwrap_or(Value::Null);
-    let definition = maybe_enrich_locations(def_res.unwrap_or(Value::Null), snippet_opts);
-    let type_definition = maybe_enrich_locations(type_def_res.unwrap_or(Value::Null), snippet_opts);
-    let parent_module = maybe_enrich_locations(parent_res.unwrap_or(Value::Null), snippet_opts);
+    // One failed part must not cost the caller the others, so a part that
+    // failed is left `null` — and named under `errors`, because on its own that
+    // `null` would read as "rust-analyzer found nothing". A part that really
+    // found nothing arrives here as `Ok(null)` and is not listed.
+    let mut errors = serde_json::Map::new();
+    let mut part = |name: &str, res: Result<Value>| match res {
+        Ok(value) => value,
+        Err(e) => {
+            errors.insert(name.to_string(), json!(e.to_string()));
+            Value::Null
+        }
+    };
+    let hover = part("hover", hover_res);
+    let definition = maybe_enrich_locations(part("definition", def_res), snippet_opts);
+    let type_definition =
+        maybe_enrich_locations(part("type_definition", type_def_res), snippet_opts);
+    let parent_module = maybe_enrich_locations(part("parent_module", parent_res), snippet_opts);
 
     let (refs_value, refs_timed_out) = match refs_res {
-        Ok(Ok(v)) => (v, false),
-        Ok(Err(_)) => (Value::Null, false),
+        Ok(res) => (part("references_sample", res), false),
         Err(_) => (Value::Null, true),
     };
 
@@ -428,10 +547,12 @@ async fn handle_explore_symbol(
         "parent_module": parent_module,
         "references_sample": references_sample,
     });
+    let fields = out.as_object_mut().expect("just constructed");
     if refs_timed_out {
-        out.as_object_mut()
-            .expect("just constructed")
-            .insert("references_timed_out".to_string(), json!(true));
+        fields.insert("references_timed_out".to_string(), json!(true));
+    }
+    if !errors.is_empty() {
+        fields.insert("errors".to_string(), Value::Object(errors));
     }
     wrap(out)
 }
@@ -482,6 +603,7 @@ async fn handle_get_type_by_name(
 
     let ws = server.resolve_workspace(&args).await?;
     let client = ws.ensure_client_started().await?;
+    ensure_index_ready(&client).await?;
 
     let raw = client.workspace_symbol(last_segment).await?;
     let all_symbols: Vec<Value> = match raw {
@@ -548,8 +670,8 @@ fn symbol_matches_path(symbol: &Value, path_parts: &[&str]) -> bool {
 }
 
 /// Open the document for the first match's location and run hover +
-/// type_definition concurrently. Per-sub-call errors degrade to null so a
-/// single failure doesn't poison the primary block.
+/// type_definition concurrently. A sub-call that fails does not cost the
+/// caller the other one.
 async fn primary_detail(
     ws: &Arc<WorkspaceEntry>,
     client: &Arc<RustAnalyzerClient>,
@@ -559,9 +681,6 @@ async fn primary_detail(
         return Value::Null;
     };
     let Some(uri_str) = location.get("uri").and_then(Value::as_str) else {
-        return Value::Null;
-    };
-    let Some(file_path) = uri_to_path_for_open(uri_str) else {
         return Value::Null;
     };
     let Some(range) = location.get("range") else {
@@ -584,9 +703,16 @@ async fn primary_detail(
         return Value::Null;
     };
 
-    let opened_uri = match ws.open_document_if_needed(&file_path).await {
+    let opened_uri = match ws.open_document_if_needed(uri_str).await {
         Ok(u) => u,
-        Err(_) => return Value::Null,
+        // Where the match is, and why there is no more to say about it:
+        // without the block the caller would read "no match".
+        Err(e) => {
+            return json!({
+                "location": location.clone(),
+                "errors": { "open": e.to_string() },
+            })
+        }
     };
 
     let (hover_res, type_def_res) = tokio::join!(
@@ -594,26 +720,34 @@ async fn primary_detail(
         client.type_definition(&opened_uri, line, character),
     );
 
-    json!({
-        "hover": hover_res.unwrap_or(Value::Null),
-        "type_definition": type_def_res.unwrap_or(Value::Null),
+    // As in `handle_explore_symbol`: a part that failed is `null` and named
+    // under `errors`, so it cannot be taken for "nothing known".
+    let mut errors = serde_json::Map::new();
+    let mut part = |name: &str, res: Result<Value>| match res {
+        Ok(value) => value,
+        Err(e) => {
+            errors.insert(name.to_string(), json!(e.to_string()));
+            Value::Null
+        }
+    };
+    let mut detail = json!({
+        "hover": part("hover", hover_res),
+        "type_definition": part("type_definition", type_def_res),
         "location": location.clone(),
-    })
-}
-
-/// Strip `file://` so the resulting absolute path can be passed to
-/// `open_document_if_needed` (which `workspace_root.join`s it; an absolute
-/// second argument wins, so the workspace root is harmless filler).
-fn uri_to_path_for_open(uri: &str) -> Option<String> {
-    uri.strip_prefix("file://").map(str::to_string)
+    });
+    if !errors.is_empty() {
+        detail["errors"] = Value::Object(errors);
+    }
+    detail
 }
 
 /// Move a file or directory inside the workspace, fixing up `mod`-decls and
 /// `use`-imports along the way. Sequence: (1) ask rust-analyzer for the
-/// `WorkspaceEdit` via `workspace/willRenameFiles`, (2) apply that edit on
-/// disk, (3) physically rename the file, (4) drop the old URI from
-/// rust-analyzer's open-doc state and any modified files so the next tool
-/// call sees fresh content.
+/// `WorkspaceEdit` via `workspace/willRenameFiles`, (2) work that edit out for
+/// every file, (3) create the destination's missing directories, write the
+/// edited files and rename, undoing what was done if a step fails, (4) drop
+/// the old URI from rust-analyzer's open-doc state and any modified files so
+/// the next tool call sees fresh content.
 async fn handle_move_file(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> Result<ToolResult> {
     let from = args["from"]
         .as_str()
@@ -628,59 +762,115 @@ async fn handle_move_file(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> R
     }
 
     let ws = server.resolve_workspace(&args).await?;
+
+    // One move at a time. Where the endpoints lie is settled below, and then
+    // rust-analyzer is asked for the edits, which takes a while; a second move
+    // let in meanwhile could turn a directory on the checked path into a way
+    // out of the workspace. One turn for every workspace of this process,
+    // since two of them can lie one inside the other. This holds the line
+    // against this server's own calls only: another process that rearranges
+    // the workspace during a move is not guarded against.
+    let _turn = DISK_WRITES.lock().await;
+
     let workspace_root = ws.root_clone();
-    let canonical_root = workspace_root
-        .canonicalize()
-        .unwrap_or_else(|_| workspace_root.clone());
+    let canonical_root = workspace_root.canonicalize().map_err(|e| {
+        anyhow!(
+            "Workspace root {} cannot be resolved: {}",
+            workspace_root.display(),
+            e
+        )
+    })?;
 
-    let from_abs = resolve_under_workspace(&workspace_root, &from);
-    let to_abs = resolve_under_workspace(&workspace_root, &to);
-
-    if !from_abs.exists() {
-        return Err(anyhow!("Source path does not exist: {}", from));
-    }
-    if to_abs.exists() {
-        return Err(anyhow!("Destination already exists: {}", to));
-    }
+    let from_given = resolve_under_workspace(&workspace_root, &from)?;
+    let to_given = resolve_under_workspace(&workspace_root, &to)?;
 
     // Both endpoints must stay inside the workspace; we never want
-    // willRenameFiles or the physical mv to escape.
-    let from_canon = from_abs.canonicalize().unwrap_or_else(|_| from_abs.clone());
-    if !from_canon.starts_with(&canonical_root) {
-        return Err(anyhow!("Source must be inside the workspace: {}", from));
+    // willRenameFiles or the physical mv to escape. Where each really lies is
+    // settled before anything is created or moved.
+    let from_path = settle_source(&from_given, &canonical_root, &from)?;
+    let to_path = settle_destination(&to_given, &canonical_root, &to)?;
+
+    // What cannot be done right is refused here, before rust-analyzer is
+    // waited for and before anything is created.
+    if from_path == canonical_root {
+        return Err(anyhow!("The workspace root cannot be moved: {}", from));
     }
-    // For `to_abs` we can't canonicalize (doesn't exist yet); compare its parent.
-    let to_parent = to_abs
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| to_abs.clone());
-    let to_parent_canon = to_parent
-        .canonicalize()
-        .unwrap_or_else(|_| to_parent.clone());
-    if !to_parent_canon.starts_with(&canonical_root) {
-        return Err(anyhow!("Destination must be inside the workspace: {}", to));
+    if to_path.starts_with(&from_path) {
+        return Err(anyhow!(
+            "Destination must not lie inside the source: {} → {}",
+            from,
+            to
+        ));
+    }
+    // A link to a relative path means something else from another directory.
+    if let Ok(target) = std::fs::read_link(&from_path) {
+        if target.is_relative() && from_path.parent() != to_path.parent() {
+            return Err(anyhow!(
+                "Source {} is a symlink to the relative path {}, which would point somewhere \
+                 else from {}; nothing was moved",
+                from,
+                target.display(),
+                to
+            ));
+        }
     }
 
-    let from_uri = format!("file://{}", from_canon.display());
-    let to_uri = format!("file://{}", to_abs.display());
+    let from_uri = crate::uri::path_to_uri(&from_path)?;
+    let to_uri = crate::uri::path_to_uri(&to_path)?;
 
     // Ensure rust-analyzer is up so it can compute the edit. We don't need to
     // didOpen the moving file — willRenameFiles is workspace-level.
     let client = ws.ensure_client_started().await?;
+    ensure_index_ready_for_edit(&client).await?;
     let edit = client.will_rename_files(&from_uri, &to_uri).await?;
 
-    let report = if edit.is_null() {
-        super::workspace_edit::ApplyReport::default()
+    // Settled again now that the waiting is over, and nothing is written
+    // unless both still lie where they were found to lie.
+    if settle_source(&from_given, &canonical_root, &from)? != from_path
+        || settle_destination(&to_given, &canonical_root, &to)? != to_path
+    {
+        return Err(anyhow!(
+            "The workspace changed under the move of {} to {}; nothing was moved",
+            from,
+            to
+        ));
+    }
+
+    // Every file's edits are worked out before anything is written.
+    let planned = if edit.is_null() {
+        None
     } else {
-        apply_workspace_edit(&edit, &canonical_root)?
+        Some(plan_workspace_edit(&edit, &canonical_root)?)
     };
 
-    if let Some(parent) = to_abs.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| anyhow!("Failed to create destination dir: {}", e))?;
+    // From here on the workspace is changed, in three steps: directories,
+    // edits, the move. A step that fails undoes the ones before it, since a
+    // declaration rewritten for a file that then did not move is a crate that
+    // no longer builds.
+    let created = match to_path.parent() {
+        Some(parent) => create_missing_dirs(&canonical_root, parent).map_err(|undone| {
+            Undone {
+                failure: anyhow!("Failed to create destination dir: {}", undone.failure),
+                left: undone.left,
+            }
+            .into_error()
+        })?,
+        None => Vec::new(),
+    };
+    let moved = (|| {
+        if let Some(planned) = &planned {
+            planned.write()?;
+        }
+        std::fs::rename(&from_path, &to_path).map_err(|e| Undone {
+            failure: anyhow!("Failed to rename {} → {}: {}", from, to, e),
+            left: planned.as_ref().map(|p| p.undo()).unwrap_or_default(),
+        })
+    })();
+    if let Err(mut undone) = moved {
+        undone.left.extend(remove_created_dirs(&created));
+        return Err(undone.into_error());
     }
-    std::fs::rename(&from_canon, &to_abs)
-        .map_err(|e| anyhow!("Failed to rename {} → {}: {}", from, to, e))?;
+    let report = planned.map(|planned| planned.report).unwrap_or_default();
 
     // Refresh rust-analyzer's view: drop the old URI plus every modified URI
     // so the next tool call reloads fresh content from disk.
@@ -689,24 +879,215 @@ async fn handle_move_file(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> R
         let _ = client.close_document(&entry.uri).await;
     }
 
-    wrap(json!({
+    let mut result = json!({
         "moved": { "from": from, "to": to },
         "edits": {
             "files_changed": report.files,
             "total_edits": report.total_edits,
         }
-    }))
+    });
+    // A move without edits reads like one that needed none. rust-analyzer
+    // limits itself to renames within one directory and answers anything else
+    // with no edits at all.
+    if report.total_edits == 0 {
+        result["note"] = json!(if from_path.parent() != to_path.parent() {
+            "No reference to what was moved was updated: rust-analyzer works out the edits for \
+             a rename within one directory only, and this move leaves the directory. `mod` \
+             declarations and `use` paths that name the old place have to be changed by hand."
+        } else {
+            "No reference to what was moved was updated: rust-analyzer returned no edits for \
+             this move."
+        });
+    }
+    wrap(result)
 }
 
-/// Resolve a tool-supplied path against the workspace root. Absolute paths are
-/// kept; relative paths are joined to `workspace_root`.
-fn resolve_under_workspace(workspace_root: &Path, p: &str) -> std::path::PathBuf {
-    let path = std::path::PathBuf::from(p);
-    if path.is_absolute() {
-        path
-    } else {
-        workspace_root.join(path)
+/// Remove the directories a failed move created, the deepest first. Returns
+/// what could not be removed, one sentence per directory.
+fn remove_created_dirs(created: &[std::path::PathBuf]) -> Vec<String> {
+    created
+        .iter()
+        .rev()
+        .filter_map(|dir| {
+            std::fs::remove_dir(dir)
+                .err()
+                .map(|e| format!("the new directory {} ({})", dir.display(), e))
+        })
+        .collect()
+}
+
+/// Held by a tool for as long as it settles where to write and writes there.
+static DISK_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The path `move_file` moves: the directory `given` lies in with symlinks and
+/// `..` resolved, and its name in there. Resolving the name as well would move
+/// the file a symlink points to and leave the link behind, pointing at nothing.
+///
+/// Both have to lie inside the workspace: the entry that moves, and for a
+/// symlink what it points to, which is the code rust-analyzer's edits are about.
+fn settle_source(
+    given: &Path,
+    canonical_root: &Path,
+    as_asked: &str,
+) -> Result<std::path::PathBuf> {
+    let outside = || anyhow!("Source must be inside the workspace: {}", as_asked);
+    if given.symlink_metadata().is_err() {
+        return Err(anyhow!("Source path does not exist: {}", as_asked));
     }
+    let target = given
+        .canonicalize()
+        .map_err(|e| anyhow!("Source path {} cannot be resolved: {}", as_asked, e))?;
+    if !target.starts_with(canonical_root) {
+        return Err(outside());
+    }
+    // A path with no name of its own (`src/..`, the root) is what it resolves to.
+    let (Some(parent), Some(name)) = (given.parent(), given.file_name()) else {
+        return Ok(target);
+    };
+    let entry = parent
+        .canonicalize()
+        .map_err(|e| anyhow!("Source path {} cannot be resolved: {}", as_asked, e))?
+        .join(name);
+    if !entry.starts_with(canonical_root) {
+        return Err(outside());
+    }
+    Ok(entry)
+}
+
+/// Where `move_file` moves to: `given` as far as it exists with symlinks and
+/// `..` resolved, the rest as named. It has to lie inside the workspace and
+/// must not be there yet, not even as a symlink to nothing.
+fn settle_destination(
+    given: &Path,
+    canonical_root: &Path,
+    as_asked: &str,
+) -> Result<std::path::PathBuf> {
+    let resolved = resolve_as_far_as_it_exists(given).map_err(|e| {
+        anyhow!(
+            "Destination must be inside the workspace: {} ({})",
+            as_asked,
+            e
+        )
+    })?;
+    if !resolved.starts_with(canonical_root) {
+        return Err(anyhow!(
+            "Destination must be inside the workspace: {}",
+            as_asked
+        ));
+    }
+    if resolved.symlink_metadata().is_ok() {
+        return Err(anyhow!("Destination already exists: {}", as_asked));
+    }
+    Ok(resolved)
+}
+
+/// Create the directories of `dir` below `canonical_root` that are missing, one
+/// at a time, each only after the one above it was looked at.
+///
+/// `create_dir_all` follows whatever it finds on the way, so a symlink put
+/// where a directory was expected would have it create directories wherever
+/// the link points. Here a symlink on the way is refused, and nothing is
+/// created below it.
+///
+/// Returns the directories it created, the outermost first, for a move that
+/// fails later to remove again; when it fails itself it removes them itself.
+fn create_missing_dirs(
+    canonical_root: &Path,
+    dir: &Path,
+) -> std::result::Result<Vec<std::path::PathBuf>, Undone> {
+    let mut created = Vec::new();
+    match create_missing_dirs_into(canonical_root, dir, &mut created) {
+        Ok(()) => Ok(created),
+        Err(failure) => Err(Undone {
+            failure,
+            left: remove_created_dirs(&created),
+        }),
+    }
+}
+
+fn create_missing_dirs_into(
+    canonical_root: &Path,
+    dir: &Path,
+    created: &mut Vec<std::path::PathBuf>,
+) -> Result<()> {
+    let below = dir
+        .strip_prefix(canonical_root)
+        .map_err(|_| anyhow!("{} is not inside the workspace", dir.display()))?;
+    let mut at = canonical_root.to_path_buf();
+    for component in below.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(anyhow!("{} is not a plain path", dir.display()));
+        };
+        at.push(name);
+        // Looked at again after creating: if something else got there first,
+        // what it put there is judged like anything found there.
+        for _ in 0..2 {
+            match at.symlink_metadata() {
+                Ok(found) if found.file_type().is_symlink() => {
+                    return Err(anyhow!("{} is a symlink", at.display()));
+                }
+                Ok(found) if found.is_dir() => break,
+                Ok(_) => return Err(anyhow!("{} is not a directory", at.display())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    match std::fs::create_dir(&at) {
+                        Ok(()) => {
+                            created.push(at.clone());
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => return Err(anyhow!("{}: {}", at.display(), e)),
+                    }
+                }
+                Err(e) => return Err(anyhow!("{}: {}", at.display(), e)),
+            }
+        }
+        if !at.symlink_metadata().is_ok_and(|found| found.is_dir()) {
+            return Err(anyhow!("{} is not a directory", at.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve a tool-supplied path against the workspace root. Absolute paths and
+/// `file:` URIs are kept; relative paths are joined to `workspace_root`.
+fn resolve_under_workspace(workspace_root: &Path, p: &str) -> Result<std::path::PathBuf> {
+    // Joining an absolute path onto the root yields that path.
+    Ok(workspace_root.join(crate::uri::path_argument(p)?))
+}
+
+/// Where `path` really lies: its longest part that exists with symlinks and
+/// `..` resolved, and the components that do not exist yet behind it.
+///
+/// A path that does not exist cannot be canonicalized whole, and comparing it
+/// unresolved says nothing: `ws/new/../../out` starts with `ws` component by
+/// component, and `ws/link/new` does too wherever `link` points. A `..` among
+/// the components that do not exist yet is refused, since what it would step
+/// out of is not there to be looked at; so is a component that exists but
+/// cannot be resolved, such as a symlink to nowhere.
+fn resolve_as_far_as_it_exists(path: &Path) -> Result<std::path::PathBuf> {
+    let mut existing = path;
+    let mut yet_to_exist = Vec::new();
+    let resolved = loop {
+        if let Ok(resolved) = existing.canonicalize() {
+            break resolved;
+        }
+        if existing.symlink_metadata().is_ok() {
+            return Err(anyhow!("{} cannot be resolved", existing.display()));
+        }
+        // No file name: the path ends in `..`, or there is nothing left of it.
+        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+            return Err(anyhow!(
+                "`..` behind a directory that does not exist in {}",
+                path.display()
+            ));
+        };
+        yet_to_exist.push(name);
+        existing = parent;
+    };
+    Ok(yet_to_exist
+        .into_iter()
+        .rev()
+        .fold(resolved, |path, name| path.join(name)))
 }
 
 /// Execute a cargo runnable (typically the `cargo_args` returned by
@@ -832,6 +1213,9 @@ async fn handle_impact(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> Resu
     let ws = server.resolve_workspace(&args).await?;
     let uri = ws.open_document_if_needed(&file_path).await?;
     let client = ws.current_client().await?;
+    // Before the buckets, for the same reason as in `handle_explore_symbol`:
+    // an impact of zero during a load would read as "safe to change".
+    ensure_index_ready(&client).await?;
 
     // Stage 1: four parallel queries — three direct lookups plus the two
     // hierarchy `prepare*` calls. The hierarchy fan-outs in stage 2 depend
@@ -849,13 +1233,13 @@ async fn handle_impact(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> Resu
         tokio::time::timeout(bucket_timeout, client.related_tests(&uri, line, ch)),
     );
 
-    let prep_call_items = take_prepared_items(&prep_call_res);
-    let prep_type_items = take_prepared_items(&prep_type_res);
+    let prep_call = Prepared::from(prep_call_res);
+    let prep_type = Prepared::from(prep_type_res);
 
     // Stage 2: fan out hierarchy children. A single prepared item is the
     // common case; trait methods with multiple impls return more.
-    let callers_fut = collect_caller_items(&client, &prep_call_items, bucket_timeout);
-    let implementors_fut = collect_subtype_items(&client, &prep_type_items, bucket_timeout);
+    let callers_fut = collect_caller_items(&client, prep_call, bucket_timeout);
+    let implementors_fut = collect_subtype_items(&client, prep_type, bucket_timeout);
     let (callers_collected, implementors_collected) = tokio::join!(callers_fut, implementors_fut);
 
     let references_bucket = bucket_from_locations(refs_res, SAMPLE_SIZE);
@@ -872,35 +1256,63 @@ async fn handle_impact(server: &Arc<RustAnalyzerMCPServer>, args: Value) -> Resu
     wrap(maybe_enrich_locations(value, snippet_opts))
 }
 
-/// Pull the array out of a timed `prepareXxx` result. Errors and timeouts
-/// degrade silently to empty — stage 2 just gets nothing to fan out and the
-/// resulting bucket carries `total: 0` (and `timed_out: true` if relevant —
-/// that is set by the bucket helpers based on the same inputs they see).
-fn take_prepared_items(
-    res: &std::result::Result<Result<Value>, tokio::time::error::Elapsed>,
-) -> Vec<Value> {
-    match res {
-        Ok(Ok(Value::Array(items))) => items.clone(),
-        _ => Vec::new(),
+/// What a bucket could not find out. A bucket that ran out of time or whose
+/// request failed has `total: 0` like one that found nothing, so it says which
+/// it was: `timed_out: true`, or `error` with rust-analyzer's reason.
+#[derive(Default)]
+struct BucketGaps {
+    timed_out: bool,
+    error: Option<String>,
+}
+
+impl BucketGaps {
+    fn failed(&mut self, e: &anyhow::Error) {
+        // The first reason is enough to tell the bucket is not a census.
+        self.error.get_or_insert_with(|| e.to_string());
     }
 }
 
-/// Outcome of a per-bucket fan-out: collected items plus a flag telling the
-/// caller whether at least one sub-call ran out of time so we can surface
-/// `timed_out: true` to the LLM.
+/// The outcome of a timed `prepareXxx` call: the items stage 2 fans out over,
+/// and whether there are none because the call timed out or failed.
+struct Prepared {
+    items: Vec<Value>,
+    gaps: BucketGaps,
+}
+
+impl From<std::result::Result<Result<Value>, tokio::time::error::Elapsed>> for Prepared {
+    fn from(res: std::result::Result<Result<Value>, tokio::time::error::Elapsed>) -> Self {
+        let mut gaps = BucketGaps::default();
+        let items = match res {
+            Ok(Ok(Value::Array(items))) => items,
+            Ok(Ok(_)) => Vec::new(),
+            Ok(Err(e)) => {
+                gaps.failed(&e);
+                Vec::new()
+            }
+            Err(_) => {
+                gaps.timed_out = true;
+                Vec::new()
+            }
+        };
+        Prepared { items, gaps }
+    }
+}
+
+/// Outcome of a per-bucket fan-out: collected items plus what could not be
+/// found out along the way.
 struct CollectedBucket {
     items: Vec<Value>,
-    timed_out: bool,
+    gaps: BucketGaps,
 }
 
 async fn collect_caller_items(
     client: &Arc<RustAnalyzerClient>,
-    prepared: &[Value],
+    prepared: Prepared,
     timeout: std::time::Duration,
 ) -> CollectedBucket {
     let mut items = Vec::new();
-    let mut timed_out = false;
-    for item in prepared {
+    let mut gaps = prepared.gaps;
+    for item in &prepared.items {
         match tokio::time::timeout(timeout, client.call_hierarchy_incoming(item)).await {
             Ok(Ok(Value::Array(calls))) => {
                 for call in calls {
@@ -909,57 +1321,57 @@ async fn collect_caller_items(
                     }
                 }
             }
-            Ok(Ok(_)) | Ok(Err(_)) => {}
-            Err(_) => timed_out = true,
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => gaps.failed(&e),
+            Err(_) => gaps.timed_out = true,
         }
     }
-    CollectedBucket { items, timed_out }
+    CollectedBucket { items, gaps }
 }
 
 async fn collect_subtype_items(
     client: &Arc<RustAnalyzerClient>,
-    prepared: &[Value],
+    prepared: Prepared,
     timeout: std::time::Duration,
 ) -> CollectedBucket {
     let mut items = Vec::new();
-    let mut timed_out = false;
-    for item in prepared {
+    let mut gaps = prepared.gaps;
+    for item in &prepared.items {
         match tokio::time::timeout(timeout, client.type_hierarchy_subtypes(item)).await {
             Ok(Ok(Value::Array(subs))) => items.extend(subs),
-            Ok(Ok(_)) | Ok(Err(_)) => {}
-            Err(_) => timed_out = true,
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => gaps.failed(&e),
+            Err(_) => gaps.timed_out = true,
         }
     }
-    CollectedBucket { items, timed_out }
+    CollectedBucket { items, gaps }
 }
 
 /// Wrap a timed `references`/`related_tests`-style result (Vec<Location>)
-/// into the bucket shape. Errors degrade to total=0; the timeout case is
-/// reflected with `timed_out: true`.
+/// into the bucket shape.
 fn bucket_from_locations(
     res: std::result::Result<Result<Value>, tokio::time::error::Elapsed>,
     sample_size: usize,
 ) -> Value {
-    match res {
-        Ok(Ok(Value::Array(items))) => sample_to_bucket(items, sample_size, false),
-        Ok(Ok(_)) | Ok(Err(_)) => sample_to_bucket(Vec::new(), sample_size, false),
-        Err(_) => sample_to_bucket(Vec::new(), sample_size, true),
-    }
+    let Prepared { items, gaps } = Prepared::from(res);
+    sample_to_bucket(items, sample_size, gaps)
 }
 
 fn bucket_from_collected(collected: CollectedBucket, sample_size: usize) -> Value {
-    sample_to_bucket(collected.items, sample_size, collected.timed_out)
+    sample_to_bucket(collected.items, sample_size, collected.gaps)
 }
 
-fn sample_to_bucket(items: Vec<Value>, sample_size: usize, timed_out: bool) -> Value {
+fn sample_to_bucket(items: Vec<Value>, sample_size: usize, gaps: BucketGaps) -> Value {
     let total = items.len();
     let shown = total.min(sample_size);
     let sample: Vec<Value> = items.into_iter().take(sample_size).collect();
     let mut out = json!({ "items": sample, "total": total, "shown": shown });
-    if timed_out {
-        out.as_object_mut()
-            .expect("just constructed")
-            .insert("timed_out".to_string(), json!(true));
+    let fields = out.as_object_mut().expect("just constructed");
+    if gaps.timed_out {
+        fields.insert("timed_out".to_string(), json!(true));
+    }
+    if let Some(error) = gaps.error {
+        fields.insert("error".to_string(), json!(error));
     }
     out
 }
@@ -987,6 +1399,7 @@ async fn handle_call_hierarchy(
     let ws = server.resolve_workspace(&args).await?;
     let uri = ws.open_document_if_needed(&file_path).await?;
     let client = ws.current_client().await?;
+    ensure_index_ready(&client).await?;
 
     let prepared = client.prepare_call_hierarchy(&uri, line, ch).await?;
     let prepared_items: Vec<Value> = match prepared {
@@ -1085,6 +1498,7 @@ async fn handle_type_hierarchy(
     let ws = server.resolve_workspace(&args).await?;
     let uri = ws.open_document_if_needed(&file_path).await?;
     let client = ws.current_client().await?;
+    ensure_index_ready(&client).await?;
 
     let prepared = client.prepare_type_hierarchy(&uri, line, ch).await?;
     let prepared_items: Vec<Value> = match prepared {
@@ -1144,6 +1558,7 @@ async fn handle_workspace_symbol(
     let snippet_opts = params::snippet_opts(&args);
     let ws = server.resolve_workspace(&args).await?;
     let client = ws.ensure_client_started().await?;
+    ensure_index_ready(&client).await?;
     let value = client.workspace_symbol(query).await?;
     let paginated = paginate_workspace_symbol(value, cursor, limit, verbose);
     wrap(maybe_enrich_locations(paginated, snippet_opts))
@@ -1184,40 +1599,20 @@ async fn handle_diagnostics(
     let uri = ws.open_document_if_needed(&file_path).await?;
     let client = ws.current_client().await?;
 
-    // Try once eagerly — diagnostics may already be cached from a prior call.
-    let mut result = match client.diagnostics(&uri).await {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::debug!("Initial diagnostics fetch failed, will wait: {}", e);
-            json!([])
-        }
-    };
-
-    // If nothing's there yet, wait for the connection task to publish something
-    // for us. Each wake-up could be for a different URI, so we re-check the
-    // map after each pulse and bail out as soon as ours is non-empty or the
-    // overall budget expires.
-    let total_budget = tokio::time::Duration::from_secs(8);
-    let pulse_timeout = tokio::time::Duration::from_secs(2);
-    let deadline = tokio::time::Instant::now() + total_budget;
-    while result.as_array().is_some_and(|a| a.is_empty()) {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        let wait = pulse_timeout.min(remaining);
-        if client.wait_for_diagnostics_change(wait).await.is_err() {
-            // No publish in this window; one more chance to read whatever's there.
-            break;
-        }
-        match client.diagnostics(&uri).await {
-            Ok(v) => result = v,
-            Err(e) => tracing::debug!("Transient diagnostics error after pulse: {}", e),
-        }
-    }
-
-    let diagnostics = format_diagnostics(&file_path, &result);
+    let fresh = client.fresh_diagnostics(&uri).await?;
+    let mut diagnostics = format_diagnostics(&file_path, &fresh.items);
+    report_coverage(&mut diagnostics, fresh.coverage);
     wrap(diagnostics)
+}
+
+/// Says in the report itself how far it can be relied on. Unlike a lookup, a
+/// diagnostics list is still worth having when it is incomplete — but only if
+/// it cannot be mistaken for the whole of it, least of all when it is empty.
+fn report_coverage(report: &mut Value, coverage: Coverage) {
+    report["complete"] = json!(coverage.is_complete());
+    if let Some(note) = coverage.note() {
+        report["note"] = json!(note);
+    }
 }
 
 async fn handle_workspace_diagnostics(
@@ -1234,14 +1629,15 @@ async fn handle_workspace_diagnostics(
     let snippet_opts = params::snippet_opts(&args);
     let ws = server.resolve_workspace(&args).await?;
     let client = ws.ensure_client_started().await?;
-    let result = client.workspace_diagnostics().await?;
+    let fresh = client.fresh_workspace_diagnostics().await?;
     let workspace_root = ws.root_clone();
-    let formatted = format_workspace_diagnostics(&workspace_root, &result);
+    let formatted = format_workspace_diagnostics(&workspace_root, &fresh.items);
     let paginated = paginate_workspace_diagnostics(formatted, cursor, limit, verbose);
-    let enriched = match snippet_opts {
+    let mut enriched = match snippet_opts {
         Some(o) => enrich_workspace_diagnostics(paginated, o),
         None => paginated,
     };
+    report_coverage(&mut enriched, fresh.coverage);
     wrap(enriched)
 }
 
@@ -1433,4 +1829,66 @@ fn format_workspace_diagnostics(workspace_root: &Path, result: &Value) -> Value 
         summary,
     })
     .expect("WorkspaceDiagnostics always serializes to JSON")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_directories_are_created_below_what_is_there() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+
+        create_missing_dirs(&root, &root.join("src/deep/er")).unwrap();
+
+        assert!(root.join("src/deep/er").is_dir());
+    }
+
+    #[test]
+    fn no_directory_is_created_through_a_symlink_found_on_the_way() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp = temp.path().canonicalize().unwrap();
+        let (root, outside) = (temp.join("ws"), temp.join("outside"));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        // Where the path was settled this was no symlink, or it would have
+        // been resolved; it became one afterwards.
+        std::os::unix::fs::symlink(&outside, root.join("new")).unwrap();
+
+        let refused = create_missing_dirs(&root, &root.join("new/deep/er"))
+            .unwrap_err()
+            .into_error();
+
+        assert!(refused.to_string().contains("is a symlink"), "{refused}");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_file_where_a_directory_is_needed_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        std::fs::write(root.join("taken"), "").unwrap();
+
+        let refused = create_missing_dirs(&root, &root.join("taken/below"))
+            .unwrap_err()
+            .into_error();
+
+        assert!(
+            refused.to_string().contains("is not a directory"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn a_directory_outside_the_root_is_not_created() {
+        let temp = tempfile::tempdir().unwrap();
+        let temp = temp.path().canonicalize().unwrap();
+        let root = temp.join("ws");
+        std::fs::create_dir(&root).unwrap();
+
+        assert!(create_missing_dirs(&root, &temp.join("elsewhere/below")).is_err());
+        assert!(!temp.join("elsewhere").exists());
+    }
 }

@@ -4,7 +4,7 @@ exclude = ["test-project", "test-project-diagnostics"]
 
 [package]
 name = "rust-analyzer-mcp"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "MCP server for rust-analyzer integration"
 authors = ["Zeeshan Ali Khan <zeenix@gmail.com>"]
@@ -19,10 +19,13 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"
+# Keeps Windows paths out of the extended-length `\\?\` form, which nothing downstream parses.
+dunce = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.0", features = ["rt-multi-thread", "macros", "io-std", "io-util", "process", "sync", "signal", "time", "fs"] }
 tracing = "0.1"
+url = "2.5"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 futures = "0.3"
 which = "6.0"
@@ -35,6 +38,8 @@ test-support = { path = "test-support" }
 
 # Core testing
 tokio-test = "0.4"
+# Tests that depend on the passing of time run on a paused clock.
+tokio = { version = "1.0", features = ["test-util"] }
 assert_cmd = "2.0"          # For testing CLI behavior
 predicates = "3.0"          # Assertion predicates
 

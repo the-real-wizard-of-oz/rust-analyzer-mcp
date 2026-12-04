@@ -2,7 +2,7 @@
 //!
 //! These helpers run in `mcp::handlers` after the LSP call returns, so the LSP
 //! layer stays a thin passthrough. Each helper preserves `null` (used by the
-//! Hybrid-Error-API to signal "no result / indexer not ready").
+//! Hybrid-Error-API to signal "no result").
 //!
 //! Output shapes are wrapper objects, not raw LSP responses — the tools are
 //! consumed by LLMs that benefit from explicit `total` / `returned` /

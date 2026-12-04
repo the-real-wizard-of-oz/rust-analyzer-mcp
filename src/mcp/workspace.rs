@@ -7,11 +7,12 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::RwLock;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::{
     config::{MAX_RESTART_COUNT, RESTART_WINDOW_SECS},
     lsp::RustAnalyzerClient,
+    uri,
     util::canonicalize_path,
 };
 
@@ -31,6 +32,9 @@ const METADATA_TTL: Duration = Duration::from_secs(30);
 pub(super) struct WorkspaceEntry {
     id: String,
     root: parking_lot::RwLock<PathBuf>,
+    /// What every rust-analyzer of this workspace is started with, the first one and each one
+    /// after a restart or a change of root.
+    settings: Arc<Value>,
     client: RwLock<Option<Arc<RustAnalyzerClient>>>,
     /// Timestamps of recent automatic restarts, oldest first. Used to back off
     /// when rust-analyzer keeps crashing (see `MAX_RESTART_COUNT`).
@@ -46,10 +50,11 @@ struct CachedMetadata {
 }
 
 impl WorkspaceEntry {
-    fn new(id: String, root: PathBuf) -> Self {
+    fn new(id: String, root: PathBuf, settings: Arc<Value>) -> Self {
         Self {
             id,
             root: parking_lot::RwLock::new(canonicalize_path(root)),
+            settings,
             client: RwLock::new(None),
             restart_history: parking_lot::Mutex::new(VecDeque::new()),
             metadata_cache: parking_lot::Mutex::new(None),
@@ -87,8 +92,10 @@ impl WorkspaceEntry {
         }
 
         // If we're replacing a dead client, that counts as a restart.
-        if guard.as_ref().is_some_and(|c| c.is_dead()) {
-            self.record_restart()?;
+        if let Some(dead) = guard.as_ref().filter(|c| c.is_dead()) {
+            // When restarting is refused, the last exit is the reason to give.
+            self.record_restart()
+                .map_err(|e| anyhow!("{e}. The last one: {}", dead.died_error()))?;
             warn!(
                 "rust-analyzer process for workspace {} died; restarting",
                 self.id
@@ -103,7 +110,13 @@ impl WorkspaceEntry {
         }
 
         let workspace_root = self.root.read().clone();
-        let client = Arc::new(RustAnalyzerClient::new(workspace_root));
+        // rust-analyzer says nothing about settings it does not recognise, so a mistyped one
+        // is only ever found by reading what was sent.
+        info!("rust-analyzer settings: {}", self.settings);
+        let client = Arc::new(RustAnalyzerClient::new(
+            workspace_root,
+            Arc::clone(&self.settings),
+        ));
         client.start().await?;
         *guard = Some(Arc::clone(&client));
         Ok(client)
@@ -124,13 +137,19 @@ impl WorkspaceEntry {
         self.client.read().await.as_ref().map(Arc::clone)
     }
 
+    /// The absolute path a tool call means by `file_path`: a path relative to
+    /// the workspace root, an absolute path, or a `file:` URI. Tool results
+    /// name files by URI, and callers hand those straight back.
+    pub fn resolve_path(&self, file_path: &str) -> Result<PathBuf> {
+        // Joining an absolute path onto the root yields that path, so this
+        // covers a relative path, an absolute one and the path of a URI.
+        let path = self.root.read().join(uri::path_argument(file_path)?);
+        Ok(uri::absolute(&path))
+    }
+
     pub async fn open_document_if_needed(&self, file_path: &str) -> Result<String> {
-        let workspace_root = self.root.read().clone();
-        let absolute_path = workspace_root.join(file_path);
-        let absolute_path = absolute_path
-            .canonicalize()
-            .unwrap_or_else(|_| absolute_path.clone());
-        let uri = format!("file://{}", absolute_path.display());
+        let absolute_path = self.resolve_path(file_path)?;
+        let uri = uri::path_to_uri(&absolute_path)?;
 
         let client = self.ensure_client_started().await?;
 
@@ -276,14 +295,18 @@ pub(super) struct WorkspaceRegistry {
     by_id: HashMap<String, Arc<WorkspaceEntry>>,
     order: Vec<String>,
     next_id: u64,
+    /// The rust-analyzer settings of this server process. They are not per workspace: every
+    /// entry, whenever it is added, runs with the same ones.
+    settings: Arc<Value>,
 }
 
 impl WorkspaceRegistry {
-    pub fn with_initial_root(root: PathBuf) -> Self {
+    pub fn with_initial_root(root: PathBuf, settings: Arc<Value>) -> Self {
         let mut reg = Self {
             by_id: HashMap::new(),
             order: Vec::new(),
             next_id: 1,
+            settings,
         };
         reg.add(root);
         reg
@@ -292,7 +315,11 @@ impl WorkspaceRegistry {
     pub fn add(&mut self, root: PathBuf) -> Arc<WorkspaceEntry> {
         let id = format!("ws-{}", self.next_id);
         self.next_id += 1;
-        let entry = Arc::new(WorkspaceEntry::new(id.clone(), root));
+        let entry = Arc::new(WorkspaceEntry::new(
+            id.clone(),
+            root,
+            Arc::clone(&self.settings),
+        ));
         self.by_id.insert(id.clone(), Arc::clone(&entry));
         self.order.push(id);
         entry
@@ -340,7 +367,55 @@ mod tests {
         write_cargo_toml(dir.path(), name);
         fs::create_dir_all(dir.path().join("src")).unwrap();
         fs::write(dir.path().join("src/lib.rs"), "// empty\n").unwrap();
-        WorkspaceEntry::new("ws-test".to_string(), dir.path().to_path_buf())
+        WorkspaceEntry::new(
+            "ws-test".to_string(),
+            dir.path().to_path_buf(),
+            Arc::new(serde_json::json!({})),
+        )
+    }
+
+    #[test]
+    fn file_paths_are_resolved_however_they_are_spelled() {
+        let dir = TempDir::new().unwrap();
+        let odd = dir.path().join("wörk space");
+        fs::create_dir_all(odd.join("src")).unwrap();
+        fs::write(odd.join("src/lib.rs"), "// empty\n").unwrap();
+        let entry = WorkspaceEntry::new("ws-test".to_string(), odd.clone(), Arc::new(Value::Null));
+
+        let absolute = entry.root_clone().join("src/lib.rs");
+        let as_uri = uri::path_to_uri(&absolute).unwrap();
+        assert!(as_uri.contains("w%C3%B6rk%20space"), "{as_uri}");
+
+        for spelling in ["src/lib.rs", absolute.to_str().unwrap(), as_uri.as_str()] {
+            assert_eq!(
+                entry.resolve_path(spelling).unwrap(),
+                absolute,
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_uri_with_a_host_is_no_path_under_the_workspace() {
+        let dir = TempDir::new().unwrap();
+        let entry = make_workspace(&dir, "demo");
+
+        let refused = entry
+            .resolve_path("file://elsewhere/src/lib.rs")
+            .unwrap_err();
+        assert!(refused.to_string().contains("file URI"), "{refused}");
+    }
+
+    #[test]
+    fn a_path_that_does_not_exist_still_resolves() {
+        // Nothing to canonicalize against; the error belongs to whoever reads the file.
+        let dir = TempDir::new().unwrap();
+        let entry = make_workspace(&dir, "demo");
+
+        assert_eq!(
+            entry.resolve_path("src/nowhere.rs").unwrap(),
+            entry.root_clone().join("src/nowhere.rs")
+        );
     }
 
     #[test]
@@ -408,5 +483,19 @@ mod tests {
 
         let second = entry.cargo_metadata().expect("beta metadata");
         assert_eq!(second["packages"][0]["name"], "beta");
+    }
+
+    #[test]
+    fn every_workspace_runs_with_the_settings_of_the_server() {
+        // The first root, one added later and one whose root was replaced: the settings belong
+        // to the server process, not to the workspace that happened to be there at start.
+        let settings = Arc::new(serde_json::json!({ "check": { "workspace": false } }));
+        let mut registry =
+            WorkspaceRegistry::with_initial_root(PathBuf::from("/first"), Arc::clone(&settings));
+        registry.add(PathBuf::from("/second"));
+
+        for entry in registry.list() {
+            assert_eq!(*entry.settings, *settings, "{}", entry.id());
+        }
     }
 }

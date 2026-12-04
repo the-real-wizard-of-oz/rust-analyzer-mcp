@@ -11,6 +11,7 @@ use tracing::{debug, error, info};
 use crate::{
     lsp::client::CURRENT_MCP_REQUEST_ID,
     protocol::mcp::{error_codes, MCPRequest, MCPResponse},
+    settings::Settings,
 };
 
 use super::{
@@ -48,7 +49,13 @@ impl RustAnalyzerMCPServer {
     }
 
     pub fn with_workspace(workspace_root: PathBuf) -> Self {
-        Self::build(workspace_root, persistence::default_state_dir())
+        Self::with_workspace_and_settings(workspace_root, &Settings::default())
+    }
+
+    /// A server whose rust-analyzers all run with `settings`: the one of `workspace_root` and
+    /// the one of every workspace registered later or restored from the persisted list.
+    pub fn with_workspace_and_settings(workspace_root: PathBuf, settings: &Settings) -> Self {
+        Self::build(workspace_root, persistence::default_state_dir(), settings)
     }
 
     /// Variant for tests: pin the persistence directory explicitly so tests
@@ -58,11 +65,16 @@ impl RustAnalyzerMCPServer {
         workspace_root: PathBuf,
         persistence_dir: Option<PathBuf>,
     ) -> Self {
-        Self::build(workspace_root, persistence_dir)
+        Self::build(workspace_root, persistence_dir, &Settings::default())
     }
 
-    fn build(workspace_root: PathBuf, persistence_dir: Option<PathBuf>) -> Self {
-        let mut registry = WorkspaceRegistry::with_initial_root(workspace_root);
+    fn build(
+        workspace_root: PathBuf,
+        persistence_dir: Option<PathBuf>,
+        settings: &Settings,
+    ) -> Self {
+        let mut registry =
+            WorkspaceRegistry::with_initial_root(workspace_root, Arc::new(settings.to_json()));
         if let Some(dir) = &persistence_dir {
             for root in persistence::load(dir) {
                 let already = registry.list().iter().any(|e| e.root_clone() == root);
@@ -477,7 +489,7 @@ impl RustAnalyzerMCPServer {
                     "protocolVersion": "2024-11-05",
                     "serverInfo": {
                         "name": "rust-analyzer-mcp",
-                        "version": "0.1.0"
+                        "version": env!("CARGO_PKG_VERSION")
                     },
                     "capabilities": {
                         "tools": {},
@@ -485,6 +497,9 @@ impl RustAnalyzerMCPServer {
                     }
                 }),
             ),
+            // The host's liveness check. It may arrive before `initialize` and at any point
+            // after, and a host may take a failed one for a dead server.
+            "ping" => MCPResponse::success(request.id, json!({})),
             "tools/list" => {
                 MCPResponse::success(request.id, super::tools::tools_list_result().clone())
             }
@@ -565,6 +580,22 @@ fn resolve_resource_uri(
     }
     let default = registry.default()?;
     Some((default, uri.to_string()))
+}
+
+/// Canonicalises a JSON-RPC request id (string, number, or null) into a stable
+/// HashMap key. Numbers are stringified consistently so that `1` and `1.0` map
+/// to the same task. Disjoint `s::` / `n::` prefixes prevent a string id like
+/// `"n:1"` from colliding with the numeric id `1`.
+fn canonical_id_key(id: &Value) -> String {
+    match id {
+        Value::String(s) => format!("s::{}", s),
+        Value::Number(n) => format!("n::{}", n),
+        Value::Null => "null".to_string(),
+        other => format!(
+            "x::{}",
+            serde_json::to_string(other).unwrap_or_else(|_| "unknown".to_string())
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -673,21 +704,5 @@ mod tests {
         let extra = TempDir::new().unwrap();
         server.add_workspace(extra.path().to_path_buf()).await;
         assert_eq!(server.list_workspaces().await.len(), 2);
-    }
-}
-
-/// Canonicalises a JSON-RPC request id (string, number, or null) into a stable
-/// HashMap key. Numbers are stringified consistently so that `1` and `1.0` map
-/// to the same task. Disjoint `s::` / `n::` prefixes prevent a string id like
-/// `"n:1"` from colliding with the numeric id `1`.
-fn canonical_id_key(id: &Value) -> String {
-    match id {
-        Value::String(s) => format!("s::{}", s),
-        Value::Number(n) => format!("n::{}", n),
-        Value::Null => "null".to_string(),
-        other => format!(
-            "x::{}",
-            serde_json::to_string(other).unwrap_or_else(|_| "unknown".to_string())
-        ),
     }
 }

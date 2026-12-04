@@ -158,8 +158,13 @@ mod tests {
         assert!(nested.join(FILE_NAME).is_file());
     }
 
+    /// The environment is one per process and tests run in parallel: the two
+    /// tests that set the state-dir variable take turns.
+    static STATE_DIR_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn default_state_dir_honors_override_env() {
+        let _turn = STATE_DIR_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var(STATE_DIR_ENV).ok();
         std::env::set_var(STATE_DIR_ENV, "/tmp/ramcp-test-override");
         let got = default_state_dir();
@@ -172,6 +177,7 @@ mod tests {
 
     #[test]
     fn default_state_dir_disabled_when_env_empty() {
+        let _turn = STATE_DIR_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var(STATE_DIR_ENV).ok();
         std::env::set_var(STATE_DIR_ENV, "");
         assert_eq!(default_state_dir(), None);
